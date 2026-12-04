@@ -603,10 +603,10 @@ SIREPO.app.service('rpnService', function(appState, requestSender, $rootScope) {
     };
 
     self.valueAsString = (value) => {
-        if (! angular.isDefined(value)) {
+        if (! angular.isDefined(value) || value === null) {
             return value;
         }
-        return value > 10**8
+        return angular.isNumber(value) && value > 10**8
              ? value.toExponential()
              : value.toString();
     };
