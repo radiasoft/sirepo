@@ -690,6 +690,8 @@ def _format_parameter_value(value, unit, convert_unit=None):
 
 def _generate_monte_carlo_file(data, uncertain_variables):
     """Generate a MOOSE Stochastic Tools main.i driver for the parameters file"""
+    for v in uncertain_variables:
+        _mc_validate_distribution(v)
     n = [f"{v.name}_dist" for v in uncertain_variables]
     return template_common.render_jinja(
         SIM_TYPE,
@@ -910,6 +912,42 @@ def _mc_sub_outputs(outputs):
     if not any(cc.name == _MC_CSV_OUTPUT for cc in outputs.children):
         outputs.append(_MC_CSV_OUTPUT, type="CSV")
     return res
+
+
+def _mc_validate_distribution(variable):
+    """Check the distribution's fields as MOOSE does
+
+    MOOSE rejects them at startup, but with MPI its error may be lost
+    (MPI_Abort can kill the ranks before their output is written), so
+    there would be no message naming the parameter.
+
+    Raises:
+        sirepo.util.UserAlert: which parameter and field is invalid
+    """
+    t = variable.uncertaintyDistribution
+    u = variable.get("uncertainty") or PKDict()
+    m = SCHEMA.model[t[0].lower() + t[1:] + "Distribution"]
+
+    def _err(msg):
+        raise sirepo.util.UserAlert(
+            f"Parameter {variable.name}: {t} {msg}",
+            "invalid distribution name={} type={} fields={}",
+            variable.name,
+            t,
+            u,
+        )
+
+    def _value(field):
+        return u.get(field, m[field][2])
+
+    if t == "Normal":
+        if not _value("standard_deviation") > 0:
+            _err(f"{m.standard_deviation[0]} must be greater than zero")
+    elif t == "Uniform":
+        if _value("lower_bound") > _value("upper_bound"):
+            _err(
+                f"{m.lower_bound[0]} must not be greater than {m.upper_bound[0]}"
+            )
 
 
 def _merge_input(input_file, files):

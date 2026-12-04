@@ -15,7 +15,9 @@ SIREPO.app.config(() => {
     `;
 });
 
-SIREPO.app.factory('tmap8Service', function(appDataService, appState, $rootScope) {
+SIREPO.app.factory('tmap8Service', function(appDataService, appState, rpnService, $rootScope) {
+    // relative spread of a new uncertainty around the parameter's value
+    const UNCERTAINTY_SPREAD = 0.1;
     const self = {};
     // display state of the parameter table, shared by tmap8ParameterToolbar
     // and parameterArray, which builds the groups
@@ -55,11 +57,34 @@ SIREPO.app.factory('tmap8Service', function(appDataService, appState, $rootScope
         return Boolean((self.parameterFilter.text || '').trim() || self.parameterFilter.changedOnly);
     };
 
-    // a rpnVariable's uncertainty: the default fields of its distribution's model
-    self.uncertaintyDefaults = (distributionType) => {
+    // a rpnVariable's uncertainty, centered on its value: a Normal's mean, or
+    // a Uniform's bounds, which are UNCERTAINTY_SPREAD of the value around it.
+    // The schema defaults when the value isn't a number or is zero.
+    self.uncertaintyDefaults = (variable) => {
         const res = {};
-        if (distributionType) {
-            appState.setModelDefaults(res, self.distributionModelName(distributionType));
+        const t = variable.uncertaintyDistribution;
+        if (! t) {
+            return res;
+        }
+        appState.setModelDefaults(res, self.distributionModelName(t));
+        // samples are in the parameter's unit, which is the unit of a number
+        // value. An expression's value is in the cache, but in convertUnit, if any.
+        const v = typeof variable.value === 'number' ? variable.value
+            : variable.convertUnit ? null
+            : rpnService.getRpnValue(variable.name);
+        if (typeof v !== 'number' || ! isFinite(v) || v === 0) {
+            return res;
+        }
+        // avoid float noise like 0.30000000000000004 in the fields
+        const n = (x) => parseFloat(x.toPrecision(12));
+        const d = Math.abs(v) * UNCERTAINTY_SPREAD;
+        if (t === 'Normal') {
+            res.mean = n(v);
+            res.standard_deviation = n(d);
+        }
+        else if (t === 'Uniform') {
+            res.lower_bound = n(v - d);
+            res.upper_bound = n(v + d);
         }
         return res;
     };
@@ -158,10 +183,13 @@ SIREPO.app.controller('VizController', function(appState, frameCache, panelState
 
     self.startSimulation = function() {
         // simulationSettings has the Monte Carlo samples and seed
-        self.simState.saveAndRunSimulation(['rpnVariables', 'simulationSettings']);
+        self.simState.saveAndRunSimulation(['simulationSettings', 'rpnVariables']);
     };
 
     self.simState = persistentSimulation.initSimulationState(self);
+
+    // shown by the Simulation Status panel
+    self.simState.errorMessage = () => self.errorMessage;
 
     // "View TMAP8 log" in the Simulation Status panel
     self.simState.logFileURL = () => {
@@ -218,7 +246,7 @@ SIREPO.app.directive('rpnUncertainty', function(tmap8Service) {
                     return;
                 }
                 if (newValue !== oldValue) {
-                    $scope.model[$scope.field] = tmap8Service.uncertaintyDefaults(newValue);
+                    $scope.model[$scope.field] = tmap8Service.uncertaintyDefaults($scope.model);
                 }
                 setView();
             });
@@ -419,7 +447,7 @@ SIREPO.app.directive('parameterArray', function(appState, mathRendering, rpnServ
                 }
                 else {
                     v.uncertaintyDistribution = SIREPO.APP_SCHEMA.enum.Distribution[0][0];
-                    v.uncertainty = tmap8Service.uncertaintyDefaults(v.uncertaintyDistribution);
+                    v.uncertainty = tmap8Service.uncertaintyDefaults(v);
                 }
                 setDirty();
             };
