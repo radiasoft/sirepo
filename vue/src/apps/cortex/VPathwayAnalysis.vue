@@ -162,6 +162,7 @@
                         <tbody>
                             <template v-for="r in result.radionuclides" v-bind:key="r.name">
                                 <tr
+                                    v-bind:id="`sr-pathway-${r.name}`"
                                     v-bind:class="{ 'sr-pathway-row': isNuclide(r.name), 'table-active': pathways[r.name] }"
                                     v-on:click="isNuclide(r.name) && selectNuclide(r.name)"
                                 >
@@ -236,7 +237,8 @@
  import VCortexCard from '@/apps/cortex/VCortexCard.vue';
  import VTooltip from '@/components/VTooltip.vue';
  import { db } from '@/apps/cortex/db.js';
- import { computed, reactive, ref, watch } from 'vue';
+ import { TIERS, WASTE_CLASSES, YEAR, coolingLabel, tierValueClass } from '@/apps/cortex/tiers.js';
+ import { computed, nextTick, reactive, ref, watch } from 'vue';
  import { useRoute } from 'vue-router';
  import { util } from '@/services/util.js';
 
@@ -247,9 +249,11 @@
      // the summary's pathway: coolingSeconds and metrics, see
      // sirepo.template.cortex.pathway_options
      options: Object,
+     // an analysis to run, from VLayerFindings: metric, coolingSeconds and
+     // nuclide, which is expanded and scrolled to
+     request: Object,
  });
 
- const DAY = 24 * 3600;
  // reactions and decays which produce a nuclide in a pathway, by the depletion
  // chain's reaction or decay type
  const CHANNELS = {
@@ -268,15 +272,6 @@
      'ec/beta+': { label: 'EC/β⁺', description: 'electron capture or beta-plus decay' },
      IT: { label: 'IT', description: 'isomeric transition, from an excited state' },
  };
- // POSIT: sirepo.template.cortex _SECONDS_PER_YEAR
- const YEAR = 365 * DAY;
- // units of a cooling time's label, largest first
- const COOLING_UNITS = [
-     { name: 'year', seconds: YEAR },
-     { name: 'month', seconds: YEAR / 12 },
-     { name: 'week', seconds: 7 * DAY },
-     { name: 'day', seconds: DAY },
- ];
  // labels of sirepo.template.cortex _PATHWAY_METRICS, which the summary's
  // pathway options list
  const METRIC_LABELS = {
@@ -293,40 +288,6 @@
  const PATHWAYS_EXPANDED = 3;
  // an origin which is a small part of the layer, but a large part of the metric
  const IMPURITY = { composition: 1, factor: 10, percent: 1 };
- // tiers of a metric, shown on a log scale from min to max with the total, and
- // as a muted background of each value, none for the first tier. Each band is
- // from its min to the next band's min, tick labels the min.
- // Colors as slab.py.jinja CLASS_COLORS
- const TIERS = {
-     contact_dose: {
-         min: 1e-6,
-         max: 1e4,
-         bands: [
-             { min: 1e-6, label: 'Hands-on', color: '#2ca02c' },
-             { min: 1e-5, label: 'Shielded hands-on', color: '#daa520', tick: '10 µSv/h', valueClass: 'sr-tier-value-1' },
-             { min: 2e-3, label: 'Remote', color: '#ff8c00', tick: '2 mSv/h', valueClass: 'sr-tier-value-2' },
-             { min: 1e-2, label: 'Beyond remote handling', color: '#d62728', tick: '10 mSv/h', tickRow: 1, valueClass: 'sr-tier-value-3' },
-         ],
-         caption: 'Contact dose rate limits for recycling fusion materials: hands-on handling below 10 µSv/h, shielded hands-on below 2 mSv/h and remote handling below 10 mSv/h, e.g. Gilbert et al., Waste assessment of European DEMO fusion reactor designs, Fusion Engineering and Design (2018). The contact dose rate is at the material\'s surface, whatever the amount of the material.',
-     },
-     waste_disposal_rating: {
-         min: 1e-3,
-         max: 1e2,
-         bands: [
-             { min: 1e-3, label: 'Class A', color: '#2ca02c' },
-             { min: 0.1, label: 'Class C', color: '#ff8c00', tick: '0.1', valueClass: 'sr-tier-value-2' },
-             { min: 1, label: 'Exceeds Class C', color: '#d62728', tick: '1', valueClass: 'sr-tier-value-3' },
-         ],
-         caption: 'The rating sums each radionuclide\'s specific activity relative to its limit (Fetter et al., 1990, which extends the NRC Class C limits for long-lived radionuclides, 10 CFR 61.55). As for those, below 0.1 of the limits is Class A, up to 1 is Class C, and above 1 isn\'t suitable for near-surface disposal. The NRC classification below also considers short-lived radionuclides, so it may differ.',
-     },
- };
- // NRC waste classes, as openmc.Material.waste_classification names them
- const WASTE_CLASSES = {
-     'Class A': 'the least restrictive class for near-surface disposal',
-     'Class B': 'near-surface disposal, in a stable waste form',
-     'Class C': 'near-surface disposal, in a stable form with barriers against intrusion',
-     GTCC: 'greater than Class C, generally not acceptable for near-surface disposal',
- };
  // waste classification, the time of the summary's activity and decay heat
  const coolingSeconds = ref(100 * YEAR);
  const error = ref('');
@@ -364,20 +325,6 @@
      }
      return Object.values(rv).sort((a, b) => a.label.localeCompare(b.label));
  });
-
- // a cooling time, e.g. 1 month, or the time of the depletion step used, which
- // may differ from the one selected
- const coolingLabel = (seconds) => {
-     for (const u of COOLING_UNITS) {
-         const n = Math.round(seconds / u.seconds);
-         if (n >= 1 && Math.abs(n * u.seconds - seconds) < 1) {
-             return `${n} ${u.name}${n === 1 ? '' : 's'}`;
-         }
-     }
-     return seconds < YEAR
-         ? `${(seconds / DAY).toPrecision(3)} days`
-         : `${(seconds / YEAR).toPrecision(3)} years`;
- };
 
  // percent of the layer's mass, small ones to two significant digits
  const formatComposition = (percent) => {
@@ -521,7 +468,25 @@
  const tiers = computed(() => TIERS[result.value?.metric]);
 
  // a value's muted background by its tier, none for the first
- const valueClass = (value) => tiers.value?.bands.findLast((b) => value >= b.min)?.valueClass;
+ const valueClass = (value) => tierValueClass(tiers.value, value);
+
+ watch(() => props.request, async (request) => {
+     if (! request || isRunning.value) {
+         return;
+     }
+     metric.value = request.metric;
+     coolingSeconds.value = request.coolingSeconds;
+     await run();
+     const n = request.nuclide;
+     if (! (n && result.value && result.value.radionuclides.some((r) => r.name === n))) {
+         return;
+     }
+     if (! pathways[n]) {
+         selectNuclide(n);
+     }
+     await nextTick();
+     document.getElementById(`sr-pathway-${n}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+ });
 
  watch(() => props.neutronics, () => {
      error.value = '';
@@ -573,14 +538,5 @@
      position: absolute;
      transform: translateX(-50%);
      white-space: nowrap;
- }
- .sr-tier-value-1 {
-     --bs-table-bg: rgba(218, 165, 32, 0.2);
- }
- .sr-tier-value-2 {
-     --bs-table-bg: rgba(255, 140, 0, 0.2);
- }
- .sr-tier-value-3 {
-     --bs-table-bg: rgba(214, 39, 40, 0.2);
  }
 </style>
