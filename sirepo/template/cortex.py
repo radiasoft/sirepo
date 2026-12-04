@@ -10,6 +10,7 @@ from sirepo.template import template_common
 import cortex_tea.component_def
 import cortex_tea.material_def
 import cortex_tea.plotting
+import contextlib
 import cortex_tea.tea_api
 import csv
 import heapq
@@ -25,6 +26,8 @@ import sirepo.mpi
 import sirepo.sim_data
 import sirepo.simulation_db
 import sirepo.template.openmc
+import tempfile
+import time
 import zipfile
 
 CORTEX_RUN_LOG = "cortex.log"
@@ -57,20 +60,43 @@ _PATHWAY_COOLING_SECONDS = frozenset(
     )
 )
 
+#: fraction of a metric whose radionuclides are traced to their origins,
+#: largest first: a few carry nearly all of it, and each trace takes seconds
+_PATHWAY_COVERAGE = 0.999
+
+#: element of a nuclide name, e.g. Ag of Ag108_m1
+_PATHWAY_ELEMENT_RE = re.compile(r"^([A-Za-z]{1,2})\d")
+
 #: rows listed by pathway analysis, the rest are summed into "Other"
 _PATHWAY_MAX_ROWS = 15
 
-#: openmc_pathway_analysis attribute_material_metric_origins metrics
-# POSIT: VPathwayAnalysis.vue METRICS
-_PATHWAY_METRICS = frozenset(
-    ("activity", "contact_dose", "decay_heat", "waste_disposal_rating")
+#: openmc.Material method which gives a metric by nuclide, its args and units
+# POSIT: openmc_pathway_analysis _material_metric_by_nuclide, which
+# attribute_material_metric_origins uses, and VPathwayAnalysis.vue METRICS
+_PATHWAY_METRICS = PKDict(
+    # specific activity, as slab.py.jinja activity_units
+    activity=PKDict(method="get_activity", kwargs=PKDict(units="Bq/kg"), units="Bq/kg"),
+    contact_dose=PKDict(
+        method="get_photon_contact_dose_rate",
+        kwargs=PKDict(dose_quantity="effective"),
+        units="Sv/h",
+    ),
+    # volumetric, as the summary's decay heat (useSummary.js SUMMARY_COLUMNS)
+    decay_heat=PKDict(
+        method="get_decay_heat", kwargs=PKDict(units="W/cm3"), units="W/cm³"
+    ),
+    waste_disposal_rating=PKDict(
+        method="waste_disposal_rating", kwargs=PKDict(), units=None
+    ),
 )
 
 #: openmc nuclide name, e.g. Co60 or Ag108_m1
 _PATHWAY_NUCLIDE_RE = re.compile(r"^[A-Z][a-z]?\d{1,3}(?:_m\d)?$")
 
-#: loaded pathway inputs, kept by the agent's analysis process between requests
-_pathway = PKDict(stamp=None)
+#: seconds an analysis traces radionuclides before it stops short of
+#: `_PATHWAY_COVERAGE`, so loading and tracing finish well within the
+#: supervisor's analysis timeout (job_supervisor max_secs.analysis)
+_PATHWAY_TRACE_SECS = 90
 
 # Section and description of each report, the first pattern matching a stat
 # wins so a specific pattern must precede the general one it overlaps. A None
@@ -410,6 +436,63 @@ def csv_from_plot(plot):
     return v.getvalue()
 
 
+def stateful_compute_pathway_analysis(data, **kwargs):
+    """Attribute a layer's metric after cooling to the layer's original components
+
+    Runs openmc_pathway_analysis on the inputs that sim_api.cortex staged
+    in the user's lib dir (see SimData.pathway_lib_file). The radionuclides
+    which carry the metric are traced to their origins, largest first, until
+    `_PATHWAY_COVERAGE` of it or `_PATHWAY_TRACE_SECS`. The rest is untraced.
+
+    Args:
+        data (PKDict): data.args has metric (key of `_PATHWAY_METRICS`),
+            by_element (bool, else by nuclide), cooling_seconds (one of
+            `_PATHWAY_COOLING_SECONDS`), stamp (identifies the staged inputs)
+            and traces (saved by sim_api.cortex, see `_pathway_trace`)
+    Returns:
+        PKDict: byElement and coolingRequest (cooling_seconds, for
+            `stateful_compute_pathway_nuclide`), layer (the material's, in the
+            material map, e.g. First_Wall, see `_pathway_layer`), metric, units, coolingSeconds (of the depletion step
+            nearest cooling_seconds), total, wasteClass (of the layer at that
+            step, only for waste_disposal_rating), rows (origins, each also with composition: its percent of
+            the layer's mass before irradiation, None for "Other"),
+            radionuclides (final nuclides which carry the metric), skipped
+            (radionuclides which couldn't be traced), untraced (value and percent of the metric not traced), pathways
+            (by name of each radionuclide in radionuclides which was traced,
+            see `stateful_compute_pathway_nuclide`) and traces (new ones, for
+            sim_api.cortex to save). rows and radionuclides are name, value,
+            percent of total; largest first.
+    """
+    a = data.args
+    if a.metric not in _PATHWAY_METRICS:
+        raise AssertionError(f"invalid metric={a.metric}")
+    with _pathway_step(a) as s:
+        return _pathway_analysis(a, s)
+
+
+def stateful_compute_pathway_nuclide(data, **kwargs):
+    """Production pathway of a final nuclide of a layer after cooling
+
+    Args:
+        data (PKDict): data.args has layer, cooling_seconds, stamp and traces
+            (see `stateful_compute_pathway_analysis`), and nuclide (e.g. Mn53)
+    Returns:
+        PKDict: nuclide, origins (name, percent of the nuclide's atoms;
+            largest first) and chain (name, channel: the reaction or decay
+            which produced it, None for the first) from the largest origin
+            along the path which carries the most atoms, or error; and traces
+            (new ones, for sim_api.cortex to save)
+    """
+    a = data.args
+    if not _PATHWAY_NUCLIDE_RE.search(a.nuclide):
+        raise AssertionError(f"invalid nuclide={a.nuclide}")
+    with _pathway_step(a) as s:
+        r = _pathway_trace(s, a.nuclide)
+        if r.notes:
+            return PKDict(error=" ".join(r.notes), traces=s.new_traces)
+        return _pathway_nuclide(a.nuclide, r).pkupdate(traces=s.new_traces)
+
+
 def stateless_compute_calculate_cost(data, **kwargs):
     """Run the tea manufacturing cost model for a cortex material.
 
@@ -466,86 +549,16 @@ def stateless_compute_calculate_cost(data, **kwargs):
     )
 
 
-def stateless_compute_pathway_analysis(data, **kwargs):
-    """Attribute a layer's metric after cooling to the layer's original components
+def pathway_options():
+    """Cooling times and metrics a pathway analysis may be of, for the client
 
-    Runs openmc_pathway_analysis on the inputs that sim_api.cortex staged
-    in the user's lib dir (see SimData.pathway_lib_file).
-
-    Args:
-        data (PKDict): data.args has layer (material name in the material map,
-            e.g. First_Wall), metric (one of `_PATHWAY_METRICS`), by_element
-            (bool, else by nuclide), cooling_seconds (one of
-            `_PATHWAY_COOLING_SECONDS`), and stamp (identifies the staged inputs)
     Returns:
-        PKDict: layer, metric, units, coolingSeconds (of the depletion step
-            nearest cooling_seconds), total, wasteClass (of the layer at that
-            step), rows (origins), radionuclides (final nuclides which carry
-            the metric) and skipped (final nuclides which couldn't be traced).
-            rows and radionuclides are name, value, percent; largest first.
+        PKDict: coolingSeconds (ascending) and metrics (keys of
+            `_PATHWAY_METRICS`)
     """
-    a = data.args
-    if a.metric not in _PATHWAY_METRICS:
-        raise AssertionError(f"invalid metric={a.metric}")
-    s = _pathway_step(a)
-    r = s.pathways.attribute_material_metric_origins(
-        material_id=s.material_id,
-        metric=a.metric,
-        end_step=s.step,
-        aggregate_origins_by_element=bool(a.by_element),
-    )
     return PKDict(
-        coolingSeconds=s.cooling_seconds,
-        layer=a.layer,
-        metric=a.metric,
-        radionuclides=_pathway_rows(r.target_value, r.total_value),
-        rows=_pathway_rows(r.origin_value, r.total_value),
-        skipped=sorted(r.skipped_targets),
-        total=r.total_value,
-        units=r.units,
-        wasteClass=str(
-            s.pathways.get_material(
-                s.material_id, timestep_index=s.step
-            ).waste_classification()
-        ),
-    )
-
-
-def stateless_compute_pathway_nuclide(data, **kwargs):
-    """Production pathway of a final nuclide of a layer after cooling
-
-    Args:
-        data (PKDict): data.args has layer, cooling_seconds and stamp (see
-            `stateless_compute_pathway_analysis`), and nuclide (e.g. Mn53)
-    Returns:
-        PKDict: nuclide, origins (name, percent of the nuclide's atoms;
-            largest first) and chain (name, channel: the reaction or decay
-            which produced it, None for the first) from the largest origin
-            along the path which carries the most atoms, or error
-    """
-    a = data.args
-    if not _PATHWAY_NUCLIDE_RE.search(a.nuclide):
-        raise AssertionError(f"invalid nuclide={a.nuclide}")
-    s = _pathway_step(a)
-    # same args as attribute_material_metric_origins, which is cached
-    r = s.pathways.target_origins(
-        material_id=s.material_id,
-        target=a.nuclide,
-        end_step=s.step,
-    )
-    if r.notes:
-        return PKDict(error=" ".join(r.notes))
-    o = _pathway_rows(
-        PKDict(
-            (u, float(d.get("fraction", 0)))
-            for u, _, d in r.condensed_graph.edges(data=True)
-        ),
-        1.0,
-    )
-    return PKDict(
-        chain=_pathway_chain(r.combined_graph, o[0].name, a.nuclide) if o else [],
-        nuclide=a.nuclide,
-        origins=o,
+        coolingSeconds=sorted(_PATHWAY_COOLING_SECONDS),
+        metrics=list(_PATHWAY_METRICS.keys()),
     )
 
 
@@ -614,7 +627,7 @@ def write_parameters(data, run_dir, is_parallel):
         "cortex_materials.py",
         template_common.render_jinja(SIM_TYPE, PKDict(), "cortex_materials.py"),
     )
-    t = re.search(r"(\w+)SlabAnimation", data.report).group(1).upper()
+    t = _slab_model(data.report)
     # POSIT: slab_src_patches/inputs.py.patch also reads {t}_tbr_scaling.json
     # from dagmcPath. It isn't in the data repo yet, so it isn't fetched here
     # and the sim falls back to the local (unscaled) TBR. Add it to this list
@@ -717,6 +730,78 @@ def _json_filename(stat):
     return f"{_png_filename(stat)}.json"
 
 
+def _pathway_analysis(args, step):
+    """Body of `stateful_compute_pathway_analysis`
+
+    Args:
+        args (PKDict): see `stateful_compute_pathway_analysis`
+        step (PKDict): see `_pathway_step`
+    Returns:
+        PKDict: see `stateful_compute_pathway_analysis`
+    """
+    m = _PATHWAY_METRICS[args.metric]
+    v = PKDict(
+        (n, float(x))
+        for n, x in getattr(
+            step.pathways.get_material(step.material_id, timestep_index=step.step),
+            m.method,
+        )(by_nuclide=True, **m.kwargs).items()
+        if x > 0
+    )
+    t = sum(v.values())
+    o = PKDict()
+    k = []
+    c = 0.0
+    for n, x in sorted(v.items(), key=lambda y: -y[1]):
+        if c >= _PATHWAY_COVERAGE * t:
+            break
+        r = _pathway_trace(step, n, is_cached_only=time.monotonic() > step.deadline)
+        if r is None:
+            break
+        c += x
+        if r.notes:
+            k.append(n)
+            continue
+        for y, f in r.fractions.items():
+            y = _pathway_element(y) if args.by_element else y
+            o[y] = o.get(y, 0.0) + x * f
+    n = _pathway_rows(v, t)
+    p = _pathway_composition(step, args.by_element)
+    o = _pathway_rows(o, t)
+    for x in o:
+        x.composition = p.get(x.name)
+    rv = PKDict(
+        byElement=bool(args.by_element),
+        coolingRequest=args.cooling_seconds,
+        coolingSeconds=step.cooling_seconds,
+        layer=step.layer,
+        metric=args.metric,
+        # the traces are in hand, so expanding a radionuclide needs no request
+        pathways=PKDict(
+            (x.name, _pathway_nuclide(x.name, y))
+            for x in n
+            if (y := step.traces.get(x.name)) and not y.notes
+        ),
+        radionuclides=n,
+        rows=o,
+        skipped=sorted(k),
+        total=t,
+        traces=step.new_traces,
+        units=m.units,
+        untraced=PKDict(percent=(t - c) / t * 100 if t > 0 else 0.0, value=t - c),
+    )
+    if args.metric == "waste_disposal_rating":
+        # POSIT: slab.py.jinja waste_timeseries classifies every layer as
+        # activated metal (WASTE_METAL_LAYERS), which the NRC limits of
+        # long-lived radionuclides like Nb94 are for
+        rv.wasteClass = str(
+            step.pathways.get_material(
+                step.material_id, timestep_index=step.step
+            ).waste_classification(metal=True)
+        )
+    return rv
+
+
 def _pathway_chain(graph, origin, nuclide):
     """Path from origin to nuclide which carries the most atoms
 
@@ -764,6 +849,26 @@ def _pathway_chain(graph, origin, nuclide):
     return [PKDict(name=origin, channel=None)] + rv
 
 
+def _pathway_composition(step, by_element):
+    """The layer's composition before irradiation
+
+    Args:
+        step (PKDict): see `_pathway_step`
+        by_element (bool): by element, else by nuclide
+    Returns:
+        PKDict: percent of the layer's mass by origin
+    """
+    m = step.pathways.get_material(step.material_id, timestep_index=0)
+    t = m.get_mass_density()
+    rv = PKDict()
+    for n, x in m.get_nuclide_atom_densities().items():
+        if x <= 0:
+            continue
+        k = _pathway_element(n) if by_element else n
+        rv[k] = rv.get(k, 0.0) + m.get_mass_density(n) / t * 100
+    return rv
+
+
 def _pathway_cooling_step(results, cooling_seconds):
     """Depletion step nearest `cooling_seconds` after shutdown
 
@@ -784,6 +889,18 @@ def _pathway_cooling_step(results, cooling_seconds):
     return rv, float(t[rv])
 
 
+def _pathway_element(nuclide):
+    """Element of a nuclide, as attribute_material_metric_origins aggregates
+
+    Args:
+        nuclide (str): e.g. Ag108_m1
+    Returns:
+        str: e.g. Ag, or nuclide if it isn't a nuclide name
+    """
+    m = _PATHWAY_ELEMENT_RE.search(nuclide)
+    return m.group(1).capitalize() if m else nuclide
+
+
 def _pathway_inputs(run_dir, report):
     """openmc-pathway-analysis inputs written by the run's depletion
 
@@ -791,14 +908,11 @@ def _pathway_inputs(run_dir, report):
         run_dir (py.path): run directory
         report (str): one of `SIM_VERSION`
     Returns:
-        list: py.path of each of `SimData.PATHWAY_FILES`, empty if any is missing
+        list: py.path of each of `SimData.PATHWAY_FILES` but layer (see
+            `_pathway_layer`), empty if any is missing
     """
     # POSIT: slab.py.jinja DEPLETION_RUN_DIR and R2S_ACTIVATION_DIR
-    d = run_dir.join(
-        "slab",
-        re.search(r"(\w+)SlabAnimation", report).group(1).upper(),
-        "depletion_run",
-    )
+    d = run_dir.join("slab", _slab_model(report), "depletion_run")
     f = _SIM_DATA.PATHWAY_FILES
     rv = [
         d.join(f.chain),
@@ -811,40 +925,91 @@ def _pathway_inputs(run_dir, report):
     return []
 
 
-def _pathway_load(stamp):
-    """Load the staged pathway inputs, unless already loaded for `stamp`
+def _pathway_layer(data):
+    """The material's layer in the run's material map
 
-    Loading takes several seconds, so the agent's analysis process keeps the
-    last inputs it loaded in `_pathway`.
+    The run records it with the pathway inputs, so the analysis is of the
+    layer the run put the material in.
+
+    Args:
+        data (PKDict): the run's input
+    Returns:
+        str: material name in the material map
+    """
+    # POSIT: slab.py.jinja puts the material in the armor if it is plasma
+    # facing, else in the structure, which is the First_Wall layer of
+    # cell_material_map.csv; as VNeutronics.vue layerMaterial
+    return "Armor" if data.models.material.is_plasma_facing == "1" else "First_Wall"
+
+
+@contextlib.contextmanager
+def _pathway_load(stamp):
+    """Load the staged pathway inputs for a request
+
+    The staged files are named by `stamp`, so they are the inputs it
+    identifies. An agent downloads them into a directory of their own,
+    removed with everything loaded at the end of the request. openmc reads
+    the chain's decay data when a metric is computed, so openmc's chain file
+    is set until then.
 
     Args:
         stamp (str): identifies the staged inputs, see sim_api.cortex
-    Returns:
-        PKDict: material_map (material name to depletion material id) and
-            pathways (openmc_pathway_analysis.ActivationPathways)
+    Yields:
+        PKDict: layer (see `_pathway_layer`), material_map (material name to
+            depletion material id) and pathways
+            (openmc_pathway_analysis.ActivationPathways)
     """
+    import openmc
     import openmc_pathway_analysis
 
-    if _pathway.stamp == stamp:
-        return _pathway
-    f = PKDict(
-        {
-            k: _SIM_DATA.lib_file_abspath(_SIM_DATA.pathway_lib_file(k))
-            for k in _SIM_DATA.PATHWAY_FILES
-        }
+    c = (
+        PKDict(chain_file=openmc.config["chain_file"])
+        if "chain_file" in openmc.config
+        else PKDict()
     )
-    with pykern.pkio.open_text(f.material_map) as x:
-        m = PKDict((r["material_name"], r["mat_id"]) for r in csv.DictReader(x))
-    # invalidate in case loading fails
-    _pathway.stamp = None
-    _pathway.pkupdate(
-        material_map=m,
-        pathways=openmc_pathway_analysis.ActivationPathways(
+    d = pykern.pkio.py_path(tempfile.mkdtemp())
+    p = None
+    try:
+        # an agent downloads lib files into the current directory
+        with pykern.pkio.save_chdir(d):
+            f = PKDict(
+                {
+                    k: _SIM_DATA.lib_file_abspath(_SIM_DATA.pathway_lib_file(stamp, k))
+                    for k in _SIM_DATA.PATHWAY_FILES
+                }
+            )
+        with pykern.pkio.open_text(f.material_map) as x:
+            m = PKDict((r["material_name"], r["mat_id"]) for r in csv.DictReader(x))
+        p = openmc_pathway_analysis.ActivationPathways(
             str(f.results), chain=str(f.chain)
-        ),
-        stamp=stamp,
-    )
-    return _pathway
+        )
+        # decay data of the metrics, see _PATHWAY_METRICS
+        openmc.config["chain_file"] = str(f.chain)
+        yield PKDict(
+            layer=pykern.pkio.read_text(f.layer).strip(), material_map=m, pathways=p
+        )
+    finally:
+        if p:
+            # the library's caches are of the class, and would keep p
+            p.clear_caches()
+        # as openmc_pathway_analysis restores it
+        if "chain_file" in c:
+            openmc.config["chain_file"] = c.chain_file
+        elif "chain_file" in openmc.config:
+            del openmc.config["chain_file"]
+        pykern.pkio.unchecked_remove(d)
+
+
+def _pathway_nuclide(nuclide, trace):
+    """Production pathway of a final nuclide from its trace
+
+    Args:
+        nuclide (str): final nuclide
+        trace (PKDict): see `_pathway_trace`, which was traced
+    Returns:
+        PKDict: see `stateful_compute_pathway_nuclide`
+    """
+    return PKDict(chain=trace.chain, nuclide=nuclide, origins=trace.origins)
 
 
 def _pathway_rows(values, total):
@@ -866,28 +1031,84 @@ def _pathway_rows(values, total):
     return rv
 
 
+@contextlib.contextmanager
 def _pathway_step(args):
     """Load the staged inputs and find the layer's material and the cooling step
 
     Args:
-        args (PKDict): layer, cooling_seconds and stamp, see
-            `stateless_compute_pathway_analysis`
-    Returns:
-        PKDict: pathways (ActivationPathways), material_id, step and
-            cooling_seconds (of step)
+        args (PKDict): cooling_seconds, stamp and traces, see
+            `stateful_compute_pathway_analysis`
+    Yields:
+        PKDict: pathways (ActivationPathways), layer, material_id, step,
+            cooling_seconds (of step), deadline (time.monotonic() when tracing
+            stops, see `_PATHWAY_TRACE_SECS`), traces (by nuclide, the saved
+            ones and new ones) and new_traces (by nuclide)
     """
+    d = time.monotonic() + _PATHWAY_TRACE_SECS
     if args.cooling_seconds not in _PATHWAY_COOLING_SECONDS:
         raise AssertionError(f"invalid cooling_seconds={args.cooling_seconds}")
-    p = _pathway_load(args.stamp)
-    if args.layer not in p.material_map:
-        raise AssertionError(f"layer={args.layer} not in the material map")
-    s, c = _pathway_cooling_step(p.pathways.depletion_results, args.cooling_seconds)
-    return PKDict(
-        cooling_seconds=c,
-        material_id=p.material_map[args.layer],
-        pathways=p.pathways,
-        step=s,
+    with _pathway_load(args.stamp) as p:
+        if p.layer not in p.material_map:
+            raise AssertionError(f"layer={p.layer} not in the material map")
+        s, c = _pathway_cooling_step(p.pathways.depletion_results, args.cooling_seconds)
+        yield PKDict(
+            cooling_seconds=c,
+            deadline=d,
+            layer=p.layer,
+            material_id=p.material_map[p.layer],
+            new_traces=PKDict(),
+            pathways=p.pathways,
+            step=s,
+            traces=PKDict(args.get("traces") or ()),
+        )
+
+
+def _pathway_trace(step, nuclide, is_cached_only=False):
+    """Trace a final nuclide of the layer to its origins, unless in step.traces
+
+    The traces of all metrics are the same, and each takes seconds. A new
+    trace is added to step.traces and step.new_traces. sim_api.cortex saves
+    the new ones with the material, and sends the saved ones with requests
+    for the same run and cooling time.
+
+    Args:
+        step (PKDict): see `_pathway_step`
+        nuclide (str): final nuclide, e.g. Mn53
+        is_cached_only (bool): return None instead of tracing [False]
+    Returns:
+        PKDict: notes (why it couldn't be traced, empty if it was), and if it
+            was: fractions (of the nuclide by origin, as
+            attribute_material_metric_origins weights a metric), and origins
+            and chain (see `stateful_compute_pathway_nuclide`), or None if
+            is_cached_only and it isn't in step.traces
+    """
+    if (rv := step.traces.get(nuclide)) or is_cached_only:
+        return rv
+    r = step.pathways.target_origins(
+        material_id=step.material_id,
+        target=nuclide,
+        end_step=step.step,
     )
+    rv = PKDict(notes=list(r.notes or ()))
+    if not rv.notes:
+        e = list(r.condensed_graph.edges(data=True))
+        rv.fractions = PKDict()
+        for u, _, d in e:
+            # POSIT: attribute_material_metric_origins weights by fraction_raw
+            rv.fractions[u] = rv.fractions.get(u, 0.0) + float(
+                d.get("fraction_raw", d.get("fraction", 0))
+            )
+        rv.origins = _pathway_rows(
+            PKDict((u, float(d.get("fraction", 0))) for u, _, d in e), 1.0
+        )
+        rv.chain = (
+            _pathway_chain(r.combined_graph, rv.origins[0].name, nuclide)
+            if rv.origins
+            else []
+        )
+    step.traces[nuclide] = rv
+    step.new_traces[nuclide] = rv
+    return rv
 
 
 def _plot_from_file(plot_json, material_id, report, stat):
@@ -956,12 +1177,6 @@ def _report_type(report):
 
 
 def _save_summary_to_database(run_dir, report, stats):
-    def _material_id_from_run_dir():
-        return int(
-            sirepo.simulation_db.read_json(
-                run_dir.join(template_common.INPUT_BASE_NAME)
-            ).models.material.material_id
-        )
 
     def _summary_from_csv():
         def _value(v):
@@ -970,12 +1185,9 @@ def _save_summary_to_database(run_dir, report, stats):
             except ValueError:
                 return v
 
-        m = re.search(r"(\w+)SlabAnimation", report)
-        if not m:
-            return []
         p = run_dir.join(
             "slab",
-            m.group(1).upper(),
+            _slab_model(report),
             "neutronics_results",
             "OB_1_b6",
             "summary_results.csv",
@@ -988,7 +1200,8 @@ def _save_summary_to_database(run_dir, report, stats):
                 for row in csv.DictReader(f)
             ]
 
-    m = _material_id_from_run_dir()
+    i = sirepo.simulation_db.read_json(run_dir.join(template_common.INPUT_BASE_NAME))
+    m = int(i.models.material.material_id)
     summary = PKDict(
         material_id=m,
         model=report,
@@ -1017,10 +1230,24 @@ def _save_summary_to_database(run_dir, report, stats):
             f.write(str(run_dir.join(_png_filename(s))), f"{s}.png")
         for s in STATEPOINTS:
             f.write(str(run_dir.join(f"{s}.hdf5")), f"{s}.hdf5")
-        for p in _pathway_inputs(run_dir, report):
-            f.write(str(p), p.basename)
+        p = _pathway_inputs(run_dir, report)
+        for x in p:
+            f.write(str(x), x.basename)
+        if p:
+            f.writestr(_SIM_DATA.PATHWAY_FILES.layer, _pathway_layer(i))
         f.writestr(_SIM_DATA.SUMMARY_JSON, pykern.pkjson.dump_str(summary))
     _SIM_DATA.lib_file_write(_SIM_DATA.summary_file_from_parts(report, m), z)
+
+
+def _slab_model(report):
+    """The slab model of a report, which names its directories and inputs
+
+    Args:
+        report (str): one of `SIM_VERSION`, e.g. hcpbSlabAnimation
+    Returns:
+        str: e.g. HCPB
+    """
+    return re.search(r"(\w+)SlabAnimation", report).group(1).upper()
 
 
 # ------------------------------------------------------------------

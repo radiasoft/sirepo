@@ -17,12 +17,14 @@ class SimData(sirepo.sim_data.SimDataBase):
     #: stored with the material's other sim files (material_db.cortexdb_path)
     PATHWAY_FILES = PKDict(
         chain="bluemira_chain.xml",
+        # the material's layer in the material map, written by the run
+        layer="pathway_layer.txt",
         material_map="cell_material_map.csv",
         results="depletion_results.h5",
     )
 
-    #: lib file which identifies the staged pathway inputs, see `pathway_lib_file`
-    PATHWAY_STAMP = "pathway-stamp.json"
+    #: prefix of the lib files of staged pathway inputs, see `pathway_lib_file`
+    PATHWAY_LIB_PREFIX = "pathway-"
 
     #: json of the sim summary inside the summary zip
     SUMMARY_JSON = "summary.json"
@@ -34,17 +36,16 @@ class SimData(sirepo.sim_data.SimDataBase):
         cls._init_models(data.models)
 
     @classmethod
-    def pathway_lib_file(cls, key):
-        """Lib file a pathway input is staged to for the agent
-
-        A user has one set of staged inputs, identified by `PATHWAY_STAMP`.
+    def pathway_lib_file(cls, stamp, key):
+        """Lib file a pathway input of a run is staged to for the agent
 
         Args:
+            stamp (str): identifies the run's inputs, see sim_api.cortex
             key (str): key of `PATHWAY_FILES`
         Returns:
             str: basename in the user's lib dir
         """
-        return f"pathway-{cls.PATHWAY_FILES[key]}"
+        return f"{cls.PATHWAY_LIB_PREFIX}{stamp}-{cls.PATHWAY_FILES[key]}"
 
     @classmethod
     def parts_from_summary_file(cls, filename):

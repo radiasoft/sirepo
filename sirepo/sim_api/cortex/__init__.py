@@ -10,10 +10,13 @@ import asyncio
 import asyncio.exceptions
 import datetime
 import io
+import os
 import pykern.pkasyncio
 import pykern.pkio
+import pykern.pkjson
 import re
 import shutil
+import time
 import zipfile
 import sirepo.quest
 
@@ -35,6 +38,13 @@ _ACTION_TIMEOUT = 20
 
 _EXT = ".xlsx"
 
+#: a saved pathway analysis result is named by these
+_PATHWAY_KEY_RE = re.compile(r"^\w+$")
+
+#: staged pathway inputs of other runs older than this are removed, much
+#: longer than an analysis, see template.cortex _PATHWAY_TRACE_SECS
+_PATHWAY_STAGE_SECS = 3600
+
 _action_loop = None
 
 
@@ -54,6 +64,10 @@ def check_for_sim_summary(qcall, uid):
     def _extract(zip_file, material_id, report):
         d = pykern.pkio.mkdir_parent(
             sirepo.sim_api.cortex.material_db.cortexdb_path(material_id, report)
+        )
+        # computed from the previous run's inputs
+        pykern.pkio.unchecked_remove(
+            sirepo.sim_api.cortex.material_db.pathway_results_dir(material_id, report)
         )
         for n in zip_file.namelist():
             if n == _SIM_DATA.SUMMARY_JSON:
@@ -224,40 +238,28 @@ class API(sirepo.quest.API):
     def cortex_db_done(self, result):
         self.__loop.call_soon_threadsafe(self.__result.put_nowait, result)
 
-    async def _pathway_compute(self, method, args, compute_args):
+    async def _pathway_compute(self, method, args, compute_args, key):
         """Run a pathway analysis method of template.cortex on an agent
 
-        The inputs are stored with the material (material_db.pathway_paths),
-        which an agent can't read, so they are staged in the user's lib dir.
-        A user has one staged set, replaced when another is analyzed.
+        The result is saved with the material (material_db.pathway_results_dir),
+        so it is computed once for everyone who can view the material,
+        including public viewers. So are the traces of a cooling time: the
+        saved ones are sent with the request, and the new ones the agent
+        returns are added.
 
         Args:
-            method (str): stateless_compute method
+            method (str): stateful_compute method
             args (PKDict): material_id, is_public, model (one of
                 template.cortex.SIM_VERSION), cooling_seconds
             compute_args (PKDict): the method's own args
+            key (list): the args which identify the result, each a word
         Returns:
             PKDict: the method's result, or error
         """
-
-        def _stage(paths, stamp):
-            if (
-                _SIM_DATA.lib_file_exists(_SIM_DATA.PATHWAY_STAMP, qcall=self)
-                and pykern.pkio.read_text(
-                    _SIM_DATA.lib_file_abspath(_SIM_DATA.PATHWAY_STAMP, qcall=self)
-                )
-                == stamp
-            ):
-                return
-            for k, p in paths.items():
-                _SIM_DATA.lib_file_write(_SIM_DATA.pathway_lib_file(k), p, qcall=self)
-            # last, so a partial stage is never used
-            _SIM_DATA.lib_file_write(_SIM_DATA.PATHWAY_STAMP, stamp, qcall=self)
-
         if args.model not in sirepo.template.cortex.SIM_VERSION:
             raise AssertionError(f"invalid model={args.model}")
         # authorizes the user to the material
-        d = sirepo.sim_api.cortex.material_db.material_detail(
+        sirepo.sim_api.cortex.material_db.material_detail(
             args.material_id, args.is_public, self.auth.logged_in_user()
         )
         p = sirepo.sim_api.cortex.material_db.pathway_paths(
@@ -267,26 +269,74 @@ class API(sirepo.quest.API):
             return PKDict(
                 error="The pathway analysis inputs are not available, run the simulation again"
             )
-        # the files are replaced by each run
-        s = f"{args.material_id}-{args.model}-{p.results.mtime()}"
-        _stage(p, s)
-        return (
+        c = int(args.cooling_seconds)
+        k = [method, str(c)] + key
+        if not all(_PATHWAY_KEY_RE.search(x) for x in k):
+            raise AssertionError(f"invalid key={k}")
+        x = sirepo.sim_api.cortex.material_db.pathway_results_dir(
+            args.material_id, args.model
+        )
+        f = x.join("-".join(k) + ".json")
+        # identifies the run, the files are replaced by each run
+        s = f"{args.material_id}-{args.model}-{os.stat(str(p.results)).st_mtime_ns}"
+        if (r := _pathway_read(f, s)) is not None:
+            return r
+        # a result's name starts with its method, so it can't be this
+        t = x.join(f"traces-{c}.json")
+        self._pathway_stage(p, s)
+        r = (
             await self.call_api(
-                "statelessCompute",
+                "statefulCompute",
                 body=PKDict(
                     method=method,
                     args=compute_args.pkupdate(
                         # validated by template.cortex
-                        cooling_seconds=int(args.cooling_seconds),
-                        # POSIT: the material's layer in slab.py.jinja, as
-                        # VNeutronics.vue layerMaterial
-                        layer="Armor" if d.is_plasma_facing else "First_Wall",
+                        cooling_seconds=c,
                         stamp=s,
+                        traces=_pathway_read(t, s) or PKDict(),
                     ),
                     simulationType=SIM_TYPE,
                 ),
             )
         ).content_as_object()
+        if n := r.pkdel("traces"):
+            # read again, another request may have added traces. Two requests
+            # adding at once may lose one's traces, which are then traced again.
+            _pathway_write(t, s, (_pathway_read(t, s) or PKDict()).pkupdate(n))
+        if not r.get("error"):
+            _pathway_write(f, s, r)
+        return r
+
+    def _pathway_stage(self, paths, stamp):
+        """Stage a run's pathway inputs in the user's lib dir for the agent
+
+        The agent can't read the material's files (material_db.pathway_paths).
+        Each input is named by `stamp` and written atomically, so one which
+        exists is the complete input of that run. The inputs of other runs
+        are removed once they are too old to be in use.
+
+        Args:
+            paths (PKDict): material_db.pathway_paths
+            stamp (str): identifies the run
+        """
+        for k, p in paths.items():
+            n = _SIM_DATA.pathway_lib_file(stamp, k)
+            if _SIM_DATA.lib_file_exists(n, qcall=self):
+                continue
+            t = f"{n}.{sirepo.util.random_base62(8)}"
+            _SIM_DATA.lib_file_write(t, p, qcall=self)
+            t = _SIM_DATA.lib_file_abspath(t, qcall=self)
+            t.rename(t.dirpath().join(n))
+        x = _SIM_DATA.lib_file_abspath(n, qcall=self)
+        o = time.time() - _PATHWAY_STAGE_SECS
+        for f in pykern.pkio.sorted_glob(
+            x.dirpath().join(_SIM_DATA.PATHWAY_LIB_PREFIX + "*")
+        ):
+            if (
+                not f.basename.startswith(f"{_SIM_DATA.PATHWAY_LIB_PREFIX}{stamp}-")
+                and f.mtime() < o
+            ):
+                pykern.pkio.unchecked_remove(f)
 
     async def _sim_calculate_cost(self, args):
         """Query the material (fast) then dispatch the CPU-heavy tea
@@ -340,12 +390,13 @@ class API(sirepo.quest.API):
         Args:
             args (PKDict): see `_pathway_compute`, and metric, by_element
         Returns:
-            PKDict: see template.cortex.stateless_compute_pathway_analysis
+            PKDict: see template.cortex.stateful_compute_pathway_analysis
         """
         return await self._pathway_compute(
             "pathway_analysis",
             args,
             PKDict(by_element=bool(args.by_element), metric=args.metric),
+            [args.metric, "element" if args.by_element else "nuclide"],
         )
 
     async def _sim_pathway_nuclide(self, args):
@@ -354,12 +405,13 @@ class API(sirepo.quest.API):
         Args:
             args (PKDict): see `_pathway_compute`, and nuclide
         Returns:
-            PKDict: see template.cortex.stateless_compute_pathway_nuclide
+            PKDict: see template.cortex.stateful_compute_pathway_nuclide
         """
         return await self._pathway_compute(
             "pathway_nuclide",
             args,
             PKDict(nuclide=args.nuclide),
+            [args.nuclide],
         )
 
     async def _sim_runSim(self, args):
@@ -557,3 +609,34 @@ class _CortexDb(pykern.pkasyncio.ActionLoop):
             r = e
         qcall.cortex_db_done(r)
         return None
+
+
+def _pathway_read(path, stamp):
+    """Read a saved pathway result or traces of a run
+
+    Args:
+        path (py.path): in material_db.pathway_results_dir
+        stamp (str): identifies the run
+    Returns:
+        object: what was saved for the run, or None if it wasn't
+    """
+    if path.exists() and (rv := pykern.pkjson.load_any(path)).stamp == stamp:
+        return rv.value
+    return None
+
+
+def _pathway_write(path, stamp, value):
+    """Save a pathway result or traces of a run
+
+    The stamp is saved, because a compute may finish after another run is
+    imported, see `_pathway_read`.
+
+    Args:
+        path (py.path): in material_db.pathway_results_dir
+        stamp (str): identifies the run
+        value (object): to save
+    """
+    pykern.pkio.mkdir_parent_only(path)
+    pykern.pkio.atomic_write(
+        path, pykern.pkjson.dump_pretty(PKDict(stamp=stamp, value=value))
+    )

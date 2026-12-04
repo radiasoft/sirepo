@@ -96,11 +96,15 @@ def test_all():
             s = material_db.load_summary(_MATERIAL_ID, False, uid)
             pkunit.pkeq(["DPA"], [p.title for p in s.plots])
             # the zip has no pathway inputs
-            pkunit.pkeq(False, s.sim[_REPORT].pathway)
+            pkunit.pkeq(None, s.sim[_REPORT].pathway)
             # the zip written by the sim imports
             r = pkio.mkdir_parent(pkunit.work_dir().join("run_dir"))
             pkjson.dump_pretty(
-                PKDict(models=PKDict(material=PKDict(material_id=_MATERIAL_ID))),
+                PKDict(
+                    models=PKDict(
+                        material=PKDict(is_plasma_facing="1", material_id=_MATERIAL_ID)
+                    )
+                ),
                 filename=r.join(template_common.INPUT_BASE_NAME),
             )
             pkjson.dump_pretty(
@@ -129,14 +133,23 @@ def test_all():
             sirepo.template.cortex._save_summary_to_database(
                 r, _REPORT, ["dpa_OB_1_b6"]
             )
+            # a saved pathway analysis result of the previous run
+            x = material_db.pathway_results_dir(_MATERIAL_ID, _REPORT).join("x.json")
+            pkio.mkdir_parent_only(x)
+            x.write("{}")
             pkunit.pkeq(True, sirepo.sim_api.cortex.check_for_sim_summary(qcall, uid))
+            pkunit.pkok(not x.exists(), "previous run's pathway result not removed")
             pkunit.pkeq(b"png2", d.join("dpa_OB_1_b6.png").read_binary())
             pkunit.pkeq(b"depletion", d.join("depletion.hdf5").read_binary())
             # stored with the other files of the run
-            for n in _SIM_DATA.PATHWAY_FILES.values():
-                pkunit.pkeq(n.encode(), d.join(n).read_binary())
+            for k, n in _SIM_DATA.PATHWAY_FILES.items():
+                if k != "layer":
+                    pkunit.pkeq(n.encode(), d.join(n).read_binary())
+            # written by the run, plasma facing
+            pkunit.pkeq("Armor", d.join(_SIM_DATA.PATHWAY_FILES.layer).read())
+            # the analysis options, as the inputs are stored
             pkunit.pkeq(
-                True,
+                sirepo.template.cortex.pathway_options(),
                 material_db.load_summary(_MATERIAL_ID, False, uid).sim[_REPORT].pathway,
             )
             # the file name can't point at another material than the json

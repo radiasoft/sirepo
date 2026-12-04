@@ -145,6 +145,7 @@
         v-show="activeTab() === PATHWAY_TAB"
         v-bind:materialId="materialId"
         v-bind:neutronics="neutronics"
+        v-bind:options="simSummary.pathway"
     />
 </template>
 
