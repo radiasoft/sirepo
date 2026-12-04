@@ -83,7 +83,7 @@ _PIC_SPACE_CHARGE_FIELDS = PKDict(
 )
 
 # lume_rftrack archive element class, as
-# `lume_rftrack.archive.constructor_class()` names it (a _CINT field map is
+# `lume_rftrack.archive_elements.constructor_class()` names it (a _CINT field map is
 # its base class, interpolated cubically) -> this app's element type.
 # Others, e.g. Pillbox_Cavity (an analytic CAVITY is an RF_FieldMap_1d),
 # Multipole or TW_Structure, can't be imported.
@@ -601,9 +601,10 @@ def build_imported_data(archive, name, qcall):
     beamline position, and a Volume's tracking range and integrator its
     simulationSettings (a non-finite step keeps the default).
 
-    Each cavity's `phase` is simply its archived `phid`, nothing folded
-    in. An autophased archive turns on Autophase, so the generated script
-    phases the cavities again. Space charge has no per-element signal to
+    Each cavity's `phase` is its archived `phid` with its archived `t0`
+    folded in (`_lume_rftrack_phase()`), and Autophase stays off, so the
+    generated script tracks with the archive's own phasing rather than
+    phasing the cavities again. Space charge has no per-element signal to
     derive from, so it can only be restored from this archived setting.
     An SBEND is built with the beam's rigidity, so `beam.pc` is the
     bends' archived rigidity.
@@ -704,8 +705,6 @@ def build_imported_data(archive, name, qcall):
             float(b[0].attributes.P_over_Q) * res.models.beam.charge
         )
     s = res.models.simulationSettings
-    if archive.autophase:
-        s.autophase = "1"
     if not is_volume:
         # the archived elements' own space-charge kicks
         s.scLatticeNsteps = 0
@@ -1402,10 +1401,10 @@ def _lume_rftrack_element_to_sirepo(e, qcall, field_map_cache):
     map's field, which this app doesn't rescale.
     """
     import io
-    import lume_rftrack.archive
+    import lume_rftrack.archive_elements
     import lume_rftrack.utils
 
-    cls = lume_rftrack.archive.constructor_class(e["class"])
+    cls = lume_rftrack.archive_elements.constructor_class(e["class"])
     a = e.attributes
     c = e.get("constructor", PKDict())
     t = _LUME_RFTRACK_CLASS_TO_TYPE[cls]
@@ -1467,12 +1466,12 @@ def _lume_rftrack_element_to_sirepo(e, qcall, field_map_cache):
         res.gradient = float(a.gradient) * sf
     elif cls == "RF_FieldMap_1d":
         res.frequency = float(c.frequency)
-        res.phase = float(a.phid)
+        res.phase = _lume_rftrack_phase(e)
         _field_map_1d(numpy.real(c.Ez), c.hz, _rf_scale())
     elif cls == "RF_FieldMap_2d":
         res.fieldSource = "2dFieldMap"
         res.frequency = float(c.frequency)
-        res.phase = float(a.phid)
+        res.phase = _lume_rftrack_phase(e)
         res.l = (c.Ez.shape[0] - 1) * float(c.hz)
         b = io.StringIO()
         lume_rftrack.utils.write_field_map_2d(
@@ -1508,14 +1507,14 @@ def _lume_rftrack_element_to_sirepo(e, qcall, field_map_cache):
 def _lume_rftrack_import_errors(archive):
     """Why `archive` (`read_archive()`'s) can't be imported, one message
     per problem, or none."""
-    import lume_rftrack.archive
+    import lume_rftrack.archive_elements
 
     res = []
     rigidity = []
     a = [x[0] for x in SCHEMA.enum.OdeintAlgorithm]
     for i, e in enumerate(archive.elements):
         n = f"element {i} {str(e.name)!r} ({e['class']})"
-        cls = lume_rftrack.archive.constructor_class(e["class"])
+        cls = lume_rftrack.archive_elements.constructor_class(e["class"])
         if cls not in _LUME_RFTRACK_CLASS_TO_TYPE:
             res.append(f"{n} has no element type in this app")
             continue
@@ -1563,6 +1562,27 @@ def _lume_rftrack_import_errors(archive):
             f"its odeint_algorithm={archive.integrator.odeint_algorithm} isn't supported"
         )
     return res
+
+
+def _lume_rftrack_phase(e):
+    """`e`'s (an archived RF element's) phase [deg] with its `t0` pinned
+    to 0, as the generated script does without autophase: its archived
+    `phid` less the RF phase advance over its synchronization time `t0`
+    [mm/c], wrapped to [-180, 180). The archived `t0` is what the
+    element was actually phased with, e.g. by an autophase under other
+    settings (a cavity since turned off, correctors since changed), so
+    phasing again could differ, or fail (a cavity turned off phases to a
+    NaN `t0`).
+    """
+    p = float(e.attributes.phid)
+    if "t0" in e:
+        p -= (
+            360.0
+            * float(e.constructor.frequency)
+            * float(e.t0)
+            / (scipy.constants.c * 1000.0)
+        )
+    return (p + 180.0) % 360.0 - 180.0
 
 
 def _openpmd_job_cmd_file(run_dir, npy_filename):

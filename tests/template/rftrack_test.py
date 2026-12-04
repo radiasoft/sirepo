@@ -284,9 +284,8 @@ def test_import_refused():
 def test_import_round_trip(monkeypatch):
     """Each import_file_test archive, imported and tracked by the generated
     script, tracks like lume_rftrack's own reload of it: exactly for the
-    Volume; for the Lattice, whose cavities the script phases again from
-    the bunch rather than restoring their archived t0, to 1e-6 in Pz and
-    2e-3 of a standard deviation otherwise."""
+    Volume; for the Lattice to 1e-6 in Pz and 2e-3 of a standard deviation
+    otherwise."""
     import subprocess
     import sys
     from pykern import pkio, pkunit

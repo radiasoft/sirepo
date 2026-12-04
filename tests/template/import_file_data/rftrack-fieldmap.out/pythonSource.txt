@@ -207,7 +207,7 @@ ELEMENTS = [
         rescale_mode='factor',
         scale_factor=2.0,
         frequency_hz=1300000000.0,
-        phase_deg=10.0,
+        phase_deg=-166.21015610004383,
         nsteps=40,
         tt_nsteps=0,
         sc_nsteps=0,
@@ -233,7 +233,7 @@ ELEMENTS = [
         rescale_mode='factor',
         scale_factor=1.0,
         frequency_hz=1300000000.0,
-        phase_deg=0.0,
+        phase_deg=27.679888112806793,
         nsteps=40,
         tt_nsteps=0,
         sc_nsteps=0,
@@ -257,7 +257,7 @@ ELEMENTS = [
         cubic=False,
         file='CAVITY-fieldMapFile2d.C3-2cf9572b.dat',
         frequency_hz=3000000000.0,
-        phase_deg=0.0,
+        phase_deg=105.16148095804635,
         nsteps=20,
         tt_nsteps=0,
         sc_nsteps=0,
@@ -394,21 +394,6 @@ SETTINGS = PKDict(
 )
 
 
-def autophase(volume, bunch):
-    # A From File bunch's times and momenta are the file's own (e.g. a
-    # previous run's arrival times), so the design particle is on axis
-    # at the bunch's mean arrival time, with its mean momentum.
-    t, p, n = bunch.get_phase_space("%t %P %N").T
-    p0 = rft.Bunch6d(
-        BUNCH.mass_mev,
-        0.0,
-        BUNCH.charge,
-        numpy.array([0.0, 0.0, 0.0, 0.0, numpy.average(t, weights=n), numpy.average(p, weights=n)]),
-    )
-    volume.unset_t0()
-    volume.autophase(p0)
-
-
 def build_beamline():
     # Lattice appends elements sequentially with no absolute-position
     # concept at all -- gaps were already filled with synthetic Drifts
@@ -458,7 +443,6 @@ def main():
     lume_rftrack.utils.save_particles("initial_particles.npy", bunch)
 
     volume = build_beamline()
-    autophase(volume, bunch)
     # nonzero: RF_Track prints tracking progress to stdout (run.log) as
     # track() advances; after autophase(), which tracks too, so run.log
     # has only the bunch's progress
@@ -468,6 +452,12 @@ def main():
 
     simulator = lume_rftrack.simulator.RFTrackSimulator(volume, bunch)
     simulator.track()
+    if simulator.tracked_bunch.get_ngood() == 0:
+        # the UI shows this message, the last exception in run.log
+        raise RuntimeError(
+            "All particles were lost during tracking. Check the beam, apertures,"
+            " cavity phases (Autophase) and element strengths."
+        )
     lume_rftrack.utils.save_particles(
         "final_particles.npy", simulator.tracked_bunch
     )
@@ -572,6 +562,16 @@ def _build_element(spec):
         e.set_resolution(spec.resolution)
     else:
         raise AssertionError(f"unsupported element kind={spec.kind}")
+    # Autophase is off: explicitly pin t0 to 0.0 on every cavity/screen.
+    # Confirmed empirically that Volume.track() autophases each RF element
+    # (and each Screen) whose t0 is unset (t0_is_set() False), regardless
+    # of phid, and leaves an element with t0 set alone, so an element left
+    # unpinned would be silently autophased.
+    #
+    # Not emitted when the autophase() function below runs: it phases
+    # every element itself, after Volume.unset_t0().
+    if isinstance(e, (rft.RF_Field, rft.Screen)):
+        e.set_t0(0.0)
     e.set_name(spec.name)
     if spec.aperture_shape != "none":
         e.set_aperture(spec.aperture_x, spec.aperture_y, spec.aperture_shape)

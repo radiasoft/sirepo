@@ -491,6 +491,12 @@ def main():
 
     simulator = lume_rftrack.simulator.RFTrackSimulator(volume, bunch)
     simulator.track()
+    if simulator.tracked_bunch.get_ngood() == 0:
+        # the UI shows this message, the last exception in run.log
+        raise RuntimeError(
+            "All particles were lost during tracking. Check the beam, apertures,"
+            " cavity phases (Autophase) and element strengths."
+        )
     lume_rftrack.utils.save_particles(
         "final_particles.npy", simulator.tracked_bunch
     )
