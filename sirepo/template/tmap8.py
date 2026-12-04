@@ -945,9 +945,7 @@ def _mc_validate_distribution(variable):
             _err(f"{m.standard_deviation[0]} must be greater than zero")
     elif t == "Uniform":
         if _value("lower_bound") > _value("upper_bound"):
-            _err(
-                f"{m.lower_bound[0]} must not be greater than {m.upper_bound[0]}"
-            )
+            _err(f"{m.lower_bound[0]} must not be greater than {m.upper_bound[0]}")
 
 
 def _merge_input(input_file, files):
