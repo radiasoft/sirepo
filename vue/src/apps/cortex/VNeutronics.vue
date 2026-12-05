@@ -107,6 +107,13 @@
         v-bind:key="section"
         v-show="sections[section].tab === activeTab()"
     >
+        <VLayerFindings
+            v-bind:coolingSeconds="hasPathway() ? simSummary.pathway.coolingSeconds : []"
+            v-bind:isPlasmaFacing="isPlasmaFacing"
+            v-bind:reports="reportsBySection[section]"
+            v-bind:section="section"
+            v-on:analyze="analyzePathway"
+        />
         <div class="row">
             <VCol
                 v-for="report in reportsBySection[section]"
@@ -140,13 +147,23 @@
             </VCol>
         </div>
     </component>
+    <VPathwayAnalysis
+        v-if="hasPathway()"
+        v-show="activeTab() === PATHWAY_TAB"
+        v-bind:materialId="materialId"
+        v-bind:neutronics="neutronics"
+        v-bind:options="simSummary.pathway"
+        v-bind:request="pathwayRequest"
+    />
 </template>
 
 <script setup>
  import VCard from '@/components/VCard.vue';
  import VCol from '@/components/layout/VCol.vue';
  import VCortexCard from '@/apps/cortex/VCortexCard.vue';
+ import VLayerFindings from '@/apps/cortex/VLayerFindings.vue';
  import VNeutronicsSim from '@/apps/cortex/VNeutronicsSim.vue';
+ import VPathwayAnalysis from '@/apps/cortex/VPathwayAnalysis.vue';
  import VReportImage from '@/apps/cortex/VReportImage.vue';
  import VTabs from '@/components/VTabs.vue';
  import { REPORTS } from '@/apps/cortex/reports.js';
@@ -165,6 +182,8 @@
      neutronics: String,
  });
  const reportsBySection = reactive({});
+ // after the report tabs, when the run has the inputs (summary pathway)
+ const PATHWAY_TAB = 'Isotopic Pathway Analysis';
  const GEOMETRY_DESCRIPTION = 'Layered slab model: armor, first wall, breeder layers and vacuum vessel. The plots show results through the slab thickness (radial position).';
  // POSIT: the keys are the sections of sirepo.template.cortex _REPORT_GROUP
  const sections = {
@@ -187,6 +206,8 @@
  const isDownloading = ref(false);
  const isLoadingPlots = ref(false);
  const isReady = ref(false);
+ // an analysis asked for by a findings' link, see VPathwayAnalysis
+ const pathwayRequest = ref(null);
  const route = useRoute();
  // in the url by its key, e.g. waste-dose-rate, which activeTab() checks is visible
  const selectedTabKey = useRouteQuery('tab', '');
@@ -233,6 +254,15 @@
      const v = visibleTabs();
      return v.find((t) => tabKey(t) === selectedTabKey.value) || v[0];
  };
+
+ // run the analysis a findings' link asks for, on its tab
+ const analyzePathway = (request) => {
+     // a new object, so the same request runs again
+     pathwayRequest.value = { ...request };
+     selectTab(PATHWAY_TAB);
+ };
+
+ const hasPathway = () => Boolean(simSummary.value && simSummary.value.pathway);
 
  const hasSibling = (report, offset) => {
      return Boolean(siblingReport(report, offset));
@@ -355,7 +385,11 @@
  const tabKey = (tab) => tab.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
  const visibleTabs = () => {
-     return [...new Set(Object.keys(reportsBySection).map(s => sections[s].tab))];
+     const rv = [...new Set(Object.keys(reportsBySection).map(s => sections[s].tab))];
+     if (hasPathway()) {
+         rv.push(PATHWAY_TAB);
+     }
+     return rv;
  };
 
  const loadAndRebuild = async () => {
