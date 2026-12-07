@@ -13,6 +13,19 @@ import sirepo.util
 
 
 class SimData(sirepo.sim_data.SimDataBase):
+    #: openmc-pathway-analysis inputs of a run, in the summary zip and
+    #: stored with the material's other sim files (material_db.cortexdb_path)
+    PATHWAY_FILES = PKDict(
+        chain="bluemira_chain.xml",
+        # the material's layer in the material map, written by the run
+        layer="pathway_layer.txt",
+        material_map="cell_material_map.csv",
+        results="depletion_results.h5",
+    )
+
+    #: prefix of the lib files of staged pathway inputs, see `pathway_lib_file`
+    PATHWAY_LIB_PREFIX = "pathway-"
+
     #: json of the sim summary inside the summary zip
     SUMMARY_JSON = "summary.json"
 
@@ -21,6 +34,18 @@ class SimData(sirepo.sim_data.SimDataBase):
     @classmethod
     def fixup_old_data(cls, data, qcall, **kwargs):
         cls._init_models(data.models)
+
+    @classmethod
+    def pathway_lib_file(cls, stamp, key):
+        """Lib file a pathway input of a run is staged to for the agent
+
+        Args:
+            stamp (str): identifies the run's inputs, see sim_api.cortex
+            key (str): key of `PATHWAY_FILES`
+        Returns:
+            str: basename in the user's lib dir
+        """
+        return f"{cls.PATHWAY_LIB_PREFIX}{stamp}-{cls.PATHWAY_FILES[key]}"
 
     @classmethod
     def parts_from_summary_file(cls, filename):
