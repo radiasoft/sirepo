@@ -18,7 +18,7 @@
                         </div>
                     </div>
                     <VRunSim
-                        v-if="! isViewing && isLoaded"
+                        v-if="! isViewing() && isLoaded"
                         v-bind:sim="sims[r.impurity]"
                         v-bind:viewName="impurityReport(neutronics, r.impurity)"
                     />
@@ -29,7 +29,9 @@
                     <div class="text-muted small mb-2">
                         Components with a minimum of 0. The comparison runs the
                         simulation with them at their maximum and with none of
-                        them; {{ balance }} takes up the difference.
+                        them;
+                        <template v-if="balance">{{ balance }} takes up the difference.</template>
+                        <template v-else>the material has no other component to take up the difference.</template>
                     </div>
                     <table class="table table-sm">
                         <thead>
@@ -55,12 +57,12 @@
                     </div>
                     <div v-else-if="error" class="text-danger">{{ error }}</div>
                     <div v-else-if="! plots.length" class="text-muted">
-                        {{ isViewing
+                        {{ isViewing()
                             ? 'The impurity simulations have not been run.'
                             : 'Run both impurity simulations to compare them.' }}
                     </div>
                     <div v-for="(classes, k) in classesByWaste" v-bind:key="k" class="mb-3">
-                        <div class="fw-bold">NRC class, {{ CLASS_TITLES[k] }}</div>
+                        <div class="fw-bold">{{ classes.title }}</div>
                         <table class="table table-sm">
                             <thead>
                                 <tr>
@@ -71,7 +73,7 @@
                             </thead>
                             <tbody>
                                 <tr
-                                    v-for="c in classes"
+                                    v-for="c in classes.rows"
                                     v-bind:key="c.coolingSeconds"
                                     v-bind:class="{ 'table-warning': c.max.nrcClass !== c.min.nrcClass }"
                                 >
@@ -82,7 +84,7 @@
                             </tbody>
                         </table>
                     </div>
-                    <div v-if="hasSameScaledClasses()" class="mb-3">
+                    <div v-if="sameScaledClasses" class="mb-3">
                         The structure scaled waste disposal rating gives the same classes.
                     </div>
                     <div v-if="plots.length" class="text-muted small mb-3">
@@ -107,8 +109,14 @@
                     v-bind:viewName="impurityReport(neutronics, 'max')"
                     v-bind:title="p.title"
                     v-bind:canFullScreen="true"
+                    v-bind:downloadActions="p.downloadActions"
                 >
-                    <img v-bind:src="p.image" class="img-fluid" v-bind:alt="p.title"/>
+                    <img v-if="p.image" v-bind:src="p.image" class="img-fluid" v-bind:alt="p.title"/>
+                    <div v-else-if="p.error">{{ p.error }}</div>
+                    <div v-else>
+                        <span class="bi bi-hourglass-split"></span>
+                        Loading plot...
+                    </div>
                 </VCard>
             </VCol>
         </div>
@@ -121,6 +129,7 @@
  import VCortexCard from '@/apps/cortex/VCortexCard.vue';
  import VRunSim from '@/components/VRunSim.vue';
  import { appState } from '@/services/appstate.js';
+ import { coolingLabel } from '@/apps/cortex/tiers.js';
  import { computed, onUnmounted, reactive, ref, watch } from 'vue';
  import { db } from '@/apps/cortex/db.js';
  import { impurityReport } from '@/apps/cortex/reports.js';
@@ -131,21 +140,16 @@
      materialId: String,
      // neutronics report, e.g. hcpbSlabAnimation
      neutronics: String,
-     // the material's components: material_component_name, target_pct, min_pct, max_pct
+     // the material's components: material_component_name, target_pct, min_pct,
+     // max_pct and impurity_role (impurity, balance or null)
      components: Array,
      // summary sims of the impurity reports: max and min, undefined if not run
      runs: Object,
+     // the tab is shown; the runs are only compared then, on an agent
+     isActive: Boolean,
  });
  const emit = defineEmits(['simCompleted']);
 
- const DAY = 24 * 3600;
- // POSIT: sirepo.template.cortex _SECONDS_PER_YEAR
- const YEAR = 365 * DAY;
- // POSIT: the waste keys of sirepo.template.cortex _IMPURITY_PLOTS
- const CLASS_TITLES = {
-     waste: 'waste disposal rating',
-     waste_struct_scaled: 'structure scaled waste disposal rating',
- };
  const RUNS = [
      { impurity: 'max', title: 'Max Impurities Simulation' },
      { impurity: 'min', title: 'No Impurities Simulation' },
@@ -153,65 +157,51 @@
  const error = ref('');
  const isLoaded = appState.isLoadedRef;
  const isLoading = ref(false);
- // a public (featured) material is viewed by its id, not the owner's sim
- const isViewing = useRoute().name === 'view';
- // by key of CLASS_TITLES
+ const route = useRoute();
+ // the comparison's classes by waste key: title and rows
  const classesByWaste = ref({});
  const layer = ref('');
  const plots = ref([]);
+ // the structure scaled classes are the same, so only the others are shown
+ const sameScaledClasses = ref(false);
  // VRunSim's state of each run
  const sims = reactive({ max: {}, min: {} });
 
- // POSIT: the balance in sirepo.template.cortex _impurity_components
- const balance = computed(() => {
-     const b = props.components.filter((c) => ! isImpurity(c));
-     return b.length
-         ? b.reduce((x, c) => c.target_pct > x.target_pct ? c : x).material_component_name
-         : '';
- });
+ // the server's roles, see sirepo.template.cortex impurity_roles
+ const balance = computed(() => props.components.find(
+     (c) => c.impurity_role === 'balance')?.material_component_name || '');
 
- // POSIT: sirepo.template.cortex _impurity_components
- const isImpurity = (c) => c.min_pct === 0 && c.max_pct > 0;
-
- const impurities = computed(() => props.components.filter(isImpurity));
-
- // POSIT: sirepo.template.cortex stateless_compute_impurity_comparison
- // leaves out the structure scaled classes if they are the same
- const hasSameScaledClasses = () => plots.value.some((p) => p.name === 'waste_struct_scaled')
-     && ! classesByWaste.value.waste_struct_scaled;
+ const impurities = computed(() => props.components.filter(
+     (c) => c.impurity_role === 'impurity'));
 
  const classLabel = (c) => c.nrcClass + (c.fetterExceeds ? ' (Fetter > 1)' : '');
-
- const coolingLabel = (seconds) => {
-     if (seconds < 2 * DAY) {
-         return '1 day';
-     }
-     const y = Math.round(seconds / YEAR);
-     return y === 1 ? '1 year' : `${y} years`;
- };
 
  const compare = async () => {
      revokeImages();
      classesByWaste.value = {};
      plots.value = [];
+     sameScaledClasses.value = false;
      error.value = '';
      if (! (props.runs.max && props.runs.min)) {
          return;
      }
      isLoading.value = true;
      try {
-         const r = await db.impurityComparison(props.materialId, isViewing, props.neutronics);
+         const r = await db.impurityComparison(props.materialId, isViewing(), props.neutronics);
          if (r.error) {
              error.value = r.error;
              return;
          }
          layer.value = r.layer;
          classesByWaste.value = r.classes;
-         plots.value = r.plots.map((x) => ({
-             name: x.name,
-             title: x.title,
-             image: URL.createObjectURL(new Blob([new Uint8Array(x.png)], { type: 'image/png' })),
-         }));
+         sameScaledClasses.value = r.sameScaledClasses;
+         // as VNeutronics.vue's reports, for util.reportDownloadActions
+         plots.value = r.plots.map((x) => {
+             const p = reactive({ ...x, error: '', image: null });
+             p.downloadActions = util.reportDownloadActions(p);
+             return p;
+         });
+         loadImages(plots.value);
      }
      catch (e) {
          error.value = 'Unable to compare the simulations, please try again';
@@ -221,9 +211,36 @@
      }
  };
 
+ // a public (featured) material is viewed by its id, not the owner's sim
+ const isViewing = () => route.name === 'view';
+
+ // the saved comparison's images, one at a time, unless compared again
+ const loadImages = async (list) => {
+     for (const p of list) {
+         if (plots.value !== list) {
+             return;
+         }
+         try {
+             const b = await db.impurityImage(props.materialId, isViewing(), props.neutronics, p.name);
+             if (! b) {
+                 throw new Error('no image');
+             }
+             if (plots.value !== list) {
+                 return;
+             }
+             p.image = URL.createObjectURL(b);
+         }
+         catch (e) {
+             p.error = 'Unable to load the plot';
+         }
+     }
+ };
+
  const revokeImages = () => {
      for (const p of plots.value) {
-         URL.revokeObjectURL(p.image);
+         if (p.image) {
+             URL.revokeObjectURL(p.image);
+         }
      }
  };
 
@@ -238,10 +255,20 @@
      });
  }
 
- // when either run completes, VNeutronics reloads the summary
+ // the runs last compared, so showing the tab again doesn't compare them again
+ let compared = null;
+
+ // compare when the tab is shown, if the runs changed since the last time or
+ // it failed; VNeutronics reloads the summary when either run completes
  watch(
-     () => [props.neutronics, props.runs.max?.completed, props.runs.min?.completed],
-     compare,
+     () => [props.isActive, props.neutronics, props.runs.max?.completed, props.runs.min?.completed],
+     () => {
+         const k = [props.neutronics, props.runs.max?.completed, props.runs.min?.completed].join();
+         if (props.isActive && ! isLoading.value && (k !== compared || error.value)) {
+             compared = k;
+             compare();
+         }
+     },
      { immediate: true },
  );
 </script>

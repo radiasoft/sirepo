@@ -105,7 +105,8 @@ export const layerStats = (isPlasmaFacing) => isPlasmaFacing
     };
 
 // NRC class of 10 CFR 61.55 by the ratings of its tables
-// POSIT: slab.py.jinja _classify_from_ratios, which shades the waste plots
+// POSIT: slab.py.jinja _classify_from_ratios, which shades the waste plots, as
+// is sirepo.template.cortex _nrc_class, so a change to one is a change to both
 export const nrcClass = (long, shortA, shortB, shortC) => {
     const table2 = () => {
         if (shortA < 1) {

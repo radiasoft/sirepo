@@ -8,17 +8,18 @@ _MODEL = "hcpbSlabAnimation"
 
 
 def test_impurity_comparison_op(fc):
-    from pykern import pkio, pkunit
+    from pykern import pkio, pkjson, pkunit
     from pykern.pkcollections import PKDict
     from sirepo.sim_api.cortex import material_db
-    import cortex_impurity_test
+    import cortex_impurity_util
+    import os
     import sirepo.template.cortex
 
-    def _compare(material_id, **kwargs):
+    def _compare(material_id, op_name="impurity_comparison", **kwargs):
         return fc.sr_post(
             "cortexSim",
             PKDict(
-                op_name="impurity_comparison",
+                op_name=op_name,
                 op_args=PKDict(
                     material_id=material_id,
                     is_public=False,
@@ -34,7 +35,7 @@ def test_impurity_comparison_op(fc):
     ).op_result.material_id
     pkunit.pkre("Run the impurity simulations", _compare(m).error)
     # not plasma facing, so the First Wall
-    x = cortex_impurity_test.impurity_inputs("First_Wall")
+    x = cortex_impurity_util.impurity_inputs("First_Wall")
     for i in ("max", "min"):
         d = pkio.mkdir_parent(
             material_db.cortexdb_path(
@@ -53,11 +54,52 @@ def test_impurity_comparison_op(fc):
     pkunit.pkeq(
         PKDict(max="Class B", min="Class A"),
         PKDict(
-            max=r.classes.waste[0].max.nrcClass,
-            min=r.classes.waste[0].min.nrcClass,
+            max=r.classes.waste.rows[0].max.nrcClass,
+            min=r.classes.waste.rows[0].min.nrcClass,
         ),
     )
-    pkunit.pkeq(b"\x89PNG", bytes(r.plots[2].png[:4]))
+    # the values of each run, for download as the other plots
+    p = r.plots[2]
+    pkunit.pkeq("Time after irradiation [years]", p.x_label)
+    pkunit.pkeq(
+        ["max impurities", "no impurities"],
+        [x.label for x in p.plots],
+    )
+    pkunit.pkeq(len(p.x_points), len(p.plots[0].points))
+    pkunit.pkok("png" not in p, "png in the reply")
+    pkunit.pkeq(
+        b"\x89PNG",
+        bytes(_compare(m, op_name="impurity_image", name=p.name).image[:4]),
+    )
+    with pkunit.pkexcept("httpException"):
+        _compare(m, op_name="impurity_image", name="../x")
+    # saved with the material, and returned without the agent
+    d = material_db.impurity_results_dir(m, _MODEL)
+    pkunit.pkeq(
+        sorted(
+            ["comparison.json"]
+            + [f"{x.name}.{e}" for x in r.plots for e in ("csv", "png")]
+        ),
+        sorted(x.basename for x in d.listdir()),
+    )
+    j = d.join("comparison.json")
+    x = pkjson.load_any(j)
+    x.value.layer = "saved"
+    pkjson.dump_pretty(x, j)
+    pkunit.pkeq("saved", _compare(m).layer)
+    # a run imported again is compared again
+    f = material_db.cortexdb_path(
+        m,
+        sirepo.template.cortex.impurity_report(_MODEL, "max"),
+        "decayheat_all_cells.csv",
+    )
+    n = os.stat(str(f)).st_mtime_ns + 10**9
+    os.utime(str(f), ns=(n, n))
+    pkunit.pkeq("First Wall", _compare(m).layer)
+    pkunit.pkeq(True, r.sameScaledClasses)
+    # a run without one of the plots names it
+    pkio.unchecked_remove(f)
+    pkunit.pkre("max impurity run has no decayheat_all_cells.csv", _compare(m).error)
     # an impurity report isn't a neutronics report
     with pkunit.pkexcept("httpException"):
         _compare(m, model="hcpbSlabMinImpurityAnimation")
@@ -66,3 +108,5 @@ def test_impurity_comparison_op(fc):
     fc.sr_login_as_guest()
     with pkunit.pkexcept("httpException"):
         _compare(m)
+    with pkunit.pkexcept("httpException"):
+        _compare(m, op_name="impurity_image", name=p.name)

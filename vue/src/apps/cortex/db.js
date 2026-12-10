@@ -47,6 +47,14 @@ class DB {
         });
     }
 
+    async impurityImage(material_id, is_public, model, name) {
+        const r = await requestSender.sendRequest("cortexSim", {
+            op_name: 'impurity_image',
+            op_args: {material_id, is_public, model, name},
+        });
+        return r.image ? new Blob([new Uint8Array(r.image)], {type: 'image/png'}) : null;
+    }
+
     async insertMaterial(file) {
         return await this.#send('insert_material', {}, file);
     }
@@ -65,8 +73,8 @@ class DB {
         return r.op_result ? r.op_result.input : null;
     }
 
-    async loadOutputZip(material_id, modelName) {
-        const r = await this.#send('load_output_zip', {material_id, modelName});
+    async loadOutputZip(material_id, is_public, modelName) {
+        const r = await this.#send('load_output_zip', {material_id, is_public, modelName});
         if (r.op_result && r.op_result.zipfile) {
             return new Blob([new Uint8Array(r.op_result.zipfile)], {type: 'application/zip'});
         }
@@ -108,8 +116,8 @@ class DB {
         return await this.#send('set_material_public', {material_id, is_public});
     }
 
-    async statImage(material_id, modelName, stat) {
-        const r = await this.#send('stat_image', {material_id, modelName, stat});
+    async statImage(material_id, is_public, modelName, stat) {
+        const r = await this.#send('stat_image', {material_id, is_public, modelName, stat});
         if (r.op_result && r.op_result.image) {
             return new Blob([new Uint8Array(r.op_result.image)], {type: 'image/png'});
         }

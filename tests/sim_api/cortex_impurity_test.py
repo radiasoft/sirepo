@@ -4,9 +4,6 @@
 :license: http://www.apache.org/licenses/LICENSE-2.0.html
 """
 
-#: times (years after irradiation) of the impurity comparison test data
-_YEARS = [1.0 / (365 * 24 * 3600), 1.0 / 365, 1.0, 10.0, 100.0, 1000.0]
-
 
 def test_reports():
     from pykern import pkjson, pkunit
@@ -34,7 +31,6 @@ def test_reports():
     # every report is a slab and has its schema entries
     s = pkjson.load_any(sirepo.resource.static("json", "cortex-schema.json"))
     for r in c.SIM_VERSION:
-        pkunit.pkeq("slabAnimation", c._report_type(r))
         for k in ("frameIdFields", "model", "view"):
             pkunit.pkok(r in s[k], "report={} not in schema {}", r, k)
     pkunit.pkeq(
@@ -111,6 +107,18 @@ def test_impurity_components():
         f([_c("w", 0.5), _c("ta", 0.5), _c("re", 99.0, 0.0, 100.0)], "max")
     with pkunit.pkexcept("only impurities"):
         f([_c("re", 100.0, 0.0, 100.0)], "min")
+    r = sirepo.template.cortex.impurity_roles
+    pkunit.pkeq(
+        ["balance", None, None, None] + ["impurity"] * 5,
+        r([(c.percent, c.min_percent, c.max_percent) for c in s]),
+    )
+    # a min of 0 without a max isn't an impurity; the first of equal ones
+    pkunit.pkeq(
+        ["balance", None, None],
+        r([(50.0, 0.0, None), (50.0, None, None), (0.0, 0.0, 0.0)]),
+    )
+    pkunit.pkeq(["impurity"], r([(100.0, 0.0, 100.0)]))
+    pkunit.pkeq([], r([]))
 
 
 def test_material_definition(monkeypatch):
@@ -160,12 +168,14 @@ def test_material_definition(monkeypatch):
 def test_impurity_comparison():
     from pykern import pkunit
     from pykern.pkcollections import PKDict
+    import base64
+    import cortex_impurity_util
     import sirepo.template.cortex
 
     c = sirepo.template.cortex
     y = c._SECONDS_PER_YEAR
     r = c.stateless_compute_impurity_comparison(
-        PKDict(args=impurity_inputs("First_Wall")),
+        PKDict(args=cortex_impurity_util.impurity_inputs("First_Wall")),
     )
     pkunit.pkeq("First Wall", r.layer)
     pkunit.pkeq(
@@ -173,13 +183,29 @@ def test_impurity_comparison():
         [x.name for x in r.plots],
     )
     for x in r.plots:
-        pkunit.pkeq(b"\x89PNG", bytes(x.png[:4]))
+        pkunit.pkeq(b"\x89PNG", base64.b64decode(x.png)[:4])
+        pkunit.pkeq("Time after irradiation [years]", x.xlabel)
+    # the values of both runs, as drawn
+    x = c.plot_from_csv(r.plots[2].csv)
+    pkunit.pkeq(["", "max impurities", "no impurities"], x.legend)
+    pkunit.pkeq(cortex_impurity_util.YEARS, x.points[0])
+    pkunit.pkeq(
+        [round(1.1 / (1 + y), 12) for y in cortex_impurity_util.YEARS],
+        [round(v, 12) for v in x.points[1]],
+    )
+    pkunit.pkeq(
+        ["", "NRC Table 1, max impurities", "NRC Table 1, no impurities"],
+        c.plot_from_csv(r.plots[0].csv).legend[:3],
+    )
     # the structure scaled classes are the same, so only the plot
     pkunit.pkeq(["waste"], sorted(r.classes))
-    x = r.classes.waste
+    pkunit.pkeq(True, r.sameScaledClasses)
+    pkunit.pkeq("NRC class, waste disposal rating", r.classes.waste.title)
+    x = r.classes.waste.rows
+    # the table's times, so the client labels them exactly
     pkunit.pkeq(
         [86_400, y, 10 * y, 100 * y, 1000 * y],
-        [round(k.coolingSeconds) for k in x],
+        [k.coolingSeconds for k in x],
     )
     pkunit.pkeq(
         ["Class B", "Class B", "Class B", "Class A", "Class A"],
@@ -188,16 +214,15 @@ def test_impurity_comparison():
     pkunit.pkeq(["Class A"] * 5, [k.min.nrcClass for k in x])
     pkunit.pkeq([False] * 5, [k.max.fetterExceeds for k in x])
     # different structure scaled classes are kept
-    a = impurity_inputs("First_Wall")
-    a.max.waste_struct_scaled = waste_summary_csv(_YEARS, [5.0] * 6, [0.5] * 6)
+    a = cortex_impurity_util.impurity_inputs("First_Wall")
+    a.max.waste_struct_scaled = cortex_impurity_util.waste_summary_csv(
+        cortex_impurity_util.YEARS, [5.0] * 6, [0.5] * 6
+    )
+    x = c.stateless_compute_impurity_comparison(PKDict(args=a))
+    pkunit.pkeq(False, x.sameScaledClasses)
     pkunit.pkeq(
         ["GTCC"] * 5,
-        [
-            k.max.nrcClass
-            for k in c.stateless_compute_impurity_comparison(
-                PKDict(args=a),
-            ).classes.waste_struct_scaled
-        ],
+        [k.max.nrcClass for k in x.classes.waste_struct_scaled.rows],
     )
     # Armor has no structure scaled ratings
     pkunit.pkeq(
@@ -205,15 +230,17 @@ def test_impurity_comparison():
         [
             x.name
             for x in c.stateless_compute_impurity_comparison(
-                PKDict(args=impurity_inputs("Armor")),
+                PKDict(args=cortex_impurity_util.impurity_inputs("Armor")),
             ).plots
         ],
     )
-    a = impurity_inputs("Armor")
-    a.min.waste = waste_summary_csv(_YEARS[1:], [0.05] * 5, [0.5] * 5)
+    a = cortex_impurity_util.impurity_inputs("Armor")
+    a.min.waste = cortex_impurity_util.waste_summary_csv(
+        cortex_impurity_util.YEARS[1:], [0.05] * 5, [0.5] * 5
+    )
     with pkunit.pkexcept("different times"):
         c.stateless_compute_impurity_comparison(PKDict(args=a))
-    a = impurity_inputs("Armor")
+    a = cortex_impurity_util.impurity_inputs("Armor")
     a.min.pkdel("decay_heat")
     with pkunit.pkexcept("different files"):
         c.stateless_compute_impurity_comparison(PKDict(args=a))
@@ -264,46 +291,3 @@ def test_nrc_class():
         )
         n += 1
     pkunit.pkeq(4**4, n)
-
-
-def impurity_inputs(layer):
-    """stateless_compute_impurity_comparison args for layer
-
-    Waste: max impurities Class B until 100 years, then Class A; no impurities
-    Class A. Decay heat and shutdown dose: max impurities 10% higher.
-    """
-    from pykern.pkcollections import PKDict
-    import sirepo.template.cortex
-
-    c = sirepo.template.cortex
-    rv = PKDict(layer=layer)
-    for i, a, v in (
-        ("max", [5.0] * 4 + [0.5] * 2, 1.1),
-        ("min", [0.5] * 6, 1.0),
-    ):
-        rv[i] = PKDict()
-        for k in c.impurity_comparison_files(layer):
-            if k.startswith("waste"):
-                rv[i][k] = waste_summary_csv(_YEARS, [0.05] * 6, a)
-            else:
-                rv[i][k] = "Time,Other," + c._IMPURITY_LAYERS[layer][k] + "\n"
-                for y in _YEARS:
-                    rv[i][k] += f"{y},1.0,{v / (1 + y)}\n"
-    return rv
-
-
-def waste_summary_csv(years, table1, table2_class_a):
-    """A waste summary csv like slab.py.jinja's
-
-    Table 2 Class B and C are a tenth and a hundredth of Class A, Fetter is
-    half of Table 1.
-    """
-    import sirepo.template.cortex
-
-    c = sirepo.template.cortex
-    rv = ",".join(
-        ["Time after irradiation [years]", c._NRC_TABLE1, *c._NRC_TABLE2, c._FETTER]
-    )
-    for y, t1, a in zip(years, table1, table2_class_a):
-        rv += "\n" + ",".join(str(x) for x in (y, t1, a, a / 10, a / 100, t1 / 2))
-    return rv + "\n"

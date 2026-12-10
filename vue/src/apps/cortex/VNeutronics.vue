@@ -154,6 +154,7 @@
         v-bind:neutronics="neutronics"
         v-bind:components="components"
         v-bind:runs="impurityRuns"
+        v-bind:isActive="activeTab() === IMPURITY_TAB"
         v-on:simCompleted="loadAndRebuild()"
     />
     <VPathwayAnalysis
@@ -190,7 +191,8 @@
      materialId: String,
      materialName: String,
      isPlasmaFacing: Boolean,
-     // the material's components: material_component_name, target_pct, min_pct, max_pct
+     // the material's components: material_component_name, target_pct, min_pct,
+     // max_pct and impurity_role (impurity, balance or null)
      components: Array,
      neutronics: String,
  });
@@ -233,7 +235,7 @@
      downloadError.value = '';
      isDownloading.value = true;
      try {
-         const b = await db.loadOutputZip(props.materialId, props.neutronics);
+         const b = await db.loadOutputZip(props.materialId, isViewing(), props.neutronics);
          if (! b) {
              downloadError.value = 'The output files are not available';
              return;
@@ -281,8 +283,7 @@
  // a viewer of a public material can't run them, so only once they have run
  const hasImpurities = () => Boolean(
      props.components
-         // POSIT: sirepo.template.cortex _impurity_components
-         && props.components.some((c) => c.min_pct === 0 && c.max_pct > 0)
+         && props.components.some((c) => c.impurity_role === 'impurity')
          && (! isViewing() || (impurityRuns.value.max && impurityRuns.value.min))
  );
 
@@ -466,7 +467,7 @@
                  r.error = '';
                  // stop loading if unloaded or rebuilt
                  if (hasPlots.value && counter === rebuildCounter) {
-                     const b = await db.statImage(props.materialId, r.modelName, r.stat);
+                     const b = await db.statImage(props.materialId, isViewing(), r.modelName, r.stat);
                      if (b) {
                          r.image = URL.createObjectURL(b);
                      }

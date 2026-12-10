@@ -20,6 +20,8 @@ export default defineConfig({
     },
     server: {
         port: port,
+        // fail if the port is taken, sirepo.pkcli.service proxies to it
+        strictPort: true,
         hmr: {
             port: port,
         },

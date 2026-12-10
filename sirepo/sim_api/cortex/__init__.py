@@ -8,6 +8,7 @@ from pykern.pkcollections import PKDict
 from pykern.pkdebug import pkdc, pkdlog, pkdp, pkdexc
 import asyncio
 import asyncio.exceptions
+import base64
 import datetime
 import io
 import os
@@ -38,12 +39,19 @@ _ACTION_TIMEOUT = 20
 
 _EXT = ".xlsx"
 
+#: saved impurity comparison, in material_db.impurity_results_dir with a png
+#: and csv file of each plot it lists
+_IMPURITY_COMPARISON_JSON = "comparison.json"
+
 #: a saved pathway analysis result is named by these
 _PATHWAY_KEY_RE = re.compile(r"^\w+$")
 
 #: staged pathway inputs of other runs older than this are removed, much
 #: longer than an analysis, see template.cortex _PATHWAY_TRACE_SECS
 _PATHWAY_STAGE_SECS = 3600
+
+#: a plot of a run, see action_stat_image
+_STAT_RE = re.compile(r"^\w+$")
 
 _action_loop = None
 
@@ -242,6 +250,22 @@ class API(sirepo.quest.API):
     def cortex_db_done(self, result):
         self.__loop.call_soon_threadsafe(self.__result.put_nowait, result)
 
+    def _impurity_layer(self, args):
+        """Authorize the user to the material, and its layer in the slab
+
+        Args:
+            args (PKDict): material_id, is_public, model (one of
+                template.cortex.NEUTRONICS_REPORTS)
+        Returns:
+            str: key of template.cortex impurity_comparison_files' layer
+        """
+        if args.model not in sirepo.template.cortex.NEUTRONICS_REPORTS:
+            raise AssertionError(f"invalid model={args.model}")
+        d = sirepo.sim_api.cortex.material_db.material_detail(
+            args.material_id, args.is_public, self.auth.logged_in_user()
+        )
+        return sirepo.template.cortex.material_layer(d.is_plasma_facing)
+
     async def _pathway_compute(self, method, args, compute_args, key):
         """Run a pathway analysis method of template.cortex on an agent
 
@@ -283,7 +307,7 @@ class API(sirepo.quest.API):
         f = x.join("-".join(k) + ".json")
         # identifies the run, the files are replaced by each run
         s = f"{args.material_id}-{args.model}-{os.stat(str(p.results)).st_mtime_ns}"
-        if (r := _pathway_read(f, s)) is not None:
+        if (r := _stamped_read(f, s)) is not None:
             return r
         # a result's name starts with its method, so it can't be this
         t = x.join(f"traces-{c}.json")
@@ -297,7 +321,7 @@ class API(sirepo.quest.API):
                         # validated by template.cortex
                         cooling_seconds=c,
                         stamp=s,
-                        traces=_pathway_read(t, s) or PKDict(),
+                        traces=_stamped_read(t, s) or PKDict(),
                     ),
                     simulationType=SIM_TYPE,
                 ),
@@ -306,9 +330,9 @@ class API(sirepo.quest.API):
         if n := r.pkdel("traces"):
             # read again, another request may have added traces. Two requests
             # adding at once may lose one's traces, which are then traced again.
-            _pathway_write(t, s, (_pathway_read(t, s) or PKDict()).pkupdate(n))
+            _stamped_write(t, s, (_stamped_read(t, s) or PKDict()).pkupdate(n))
         if not r.get("error"):
-            _pathway_write(f, s, r)
+            _stamped_write(f, s, r)
         return r
 
     def _pathway_stage(self, paths, stamp):
@@ -391,43 +415,124 @@ class API(sirepo.quest.API):
     async def _sim_impurity_comparison(self, args):
         """Compare the material's layer with impurities at their max and at 0
 
+        The comparison is saved with the material the first time it is
+        computed for the impurity runs, see material_db.impurity_results_dir.
+
         Args:
             args (PKDict): material_id, is_public, model (one of
                 template.cortex.NEUTRONICS_REPORTS)
         Returns:
-            PKDict: see template.cortex.stateless_compute_impurity_comparison,
-                or error
+            PKDict: layer, classes, sameScaledClasses (see
+                template.cortex.stateless_compute_impurity_comparison) and
+                plots (list of PKDict name, title, x_label, y_label, x_points
+                and plots: label and points of each curve; the image is
+                `_sim_impurity_image`), or error
         """
-        if args.model not in sirepo.template.cortex.NEUTRONICS_REPORTS:
-            raise AssertionError(f"invalid model={args.model}")
-        # authorizes the user to the material
-        d = sirepo.sim_api.cortex.material_db.material_detail(
-            args.material_id, args.is_public, self.auth.logged_in_user()
-        )
-        # POSIT: the material's layer in slab.py.jinja, as VNeutronics.vue
-        l = "Armor" if d.is_plasma_facing else "First_Wall"
-        c = PKDict(layer=l)
-        for i in ("max", "min"):
-            c[i] = PKDict()
-            for k, f in sirepo.template.cortex.impurity_comparison_files(l).items():
-                p = sirepo.sim_api.cortex.material_db.cortexdb_path(
-                    args.material_id,
-                    sirepo.template.cortex.impurity_report(args.model, i),
-                    f,
-                )
-                if not p.exists():
-                    return PKDict(error="Run the impurity simulations to compare them")
-                c[i][k] = pykern.pkio.read_text(p)
-        return (
-            await self.call_api(
-                "statelessCompute",
-                body=PKDict(
-                    method="impurity_comparison",
-                    args=c,
-                    simulationType=SIM_TYPE,
+        layer = self._impurity_layer(args)
+        f = sirepo.template.cortex.impurity_comparison_files(layer)
+        p = PKDict(
+            (
+                i,
+                PKDict(
+                    (
+                        k,
+                        sirepo.sim_api.cortex.material_db.cortexdb_path(
+                            args.material_id,
+                            sirepo.template.cortex.impurity_report(args.model, i),
+                            v,
+                        ),
+                    )
+                    for k, v in f.items()
                 ),
             )
-        ).content_as_object()
+            for i in ("max", "min")
+        )
+        for i, v in p.items():
+            if not any(x.exists() for x in v.values()):
+                return PKDict(error="Run the impurity simulations to compare them")
+            if m := [x for x in v.values() if not x.exists()]:
+                # the run completed, but its output doesn't have the plot
+                pkdlog("missing impurity comparison files={}", m)
+                return PKDict(
+                    error=f"The {i} impurity run has no {m[0].basename}, run it again"
+                )
+        # an import rewrites a run's files, so their times identify the runs
+        s = "-".join(
+            [str(sirepo.template.cortex.IMPURITY_COMPARISON_VERSION)]
+            + [str(os.stat(str(x)).st_mtime_ns) for i in p.values() for x in i.values()]
+        )
+        d = sirepo.sim_api.cortex.material_db.impurity_results_dir(
+            args.material_id, args.model
+        )
+        j = d.join(_IMPURITY_COMPARISON_JSON)
+        if (r := _stamped_read(j, s)) is None:
+            r = (
+                await self.call_api(
+                    "statelessCompute",
+                    body=PKDict(
+                        method="impurity_comparison",
+                        args=PKDict(layer=layer).pkupdate(
+                            (
+                                i,
+                                PKDict(
+                                    (k, pykern.pkio.read_text(x)) for k, x in v.items()
+                                ),
+                            )
+                            for i, v in p.items()
+                        ),
+                        simulationType=SIM_TYPE,
+                    ),
+                )
+            ).content_as_object()
+            if "plots" not in r:
+                return r
+            for x in r.plots:
+                pykern.pkio.mkdir_parent(d)
+                pykern.pkio.atomic_write(
+                    d.join(f"{x.name}.png"),
+                    base64.b64decode(x.pkdel("png")),
+                    mode="wb",
+                )
+                pykern.pkio.atomic_write(d.join(f"{x.name}.csv"), x.pkdel("csv"))
+            # last, so the files it lists are written
+            _stamped_write(j, s, r)
+        return PKDict(
+            classes=r.classes,
+            layer=r.layer,
+            sameScaledClasses=r.sameScaledClasses,
+            plots=[
+                PKDict(
+                    name=x.name,
+                    title=x.title,
+                    x_label=x.xlabel,
+                    y_label=x.ylabel,
+                ).pkupdate(_impurity_points(d.join(f"{x.name}.csv")))
+                for x in r.plots
+            ],
+        )
+
+    async def _sim_impurity_image(self, args):
+        """A plot of the saved impurity comparison
+
+        Args:
+            args (PKDict): material_id, is_public, model (see
+                `_sim_impurity_comparison`) and name (of the plot)
+        Returns:
+            PKDict: image (png bytes as a list, as action_stat_image)
+        """
+        self._impurity_layer(args)
+        d = sirepo.sim_api.cortex.material_db.impurity_results_dir(
+            args.material_id, args.model
+        )
+        j = d.join(_IMPURITY_COMPARISON_JSON)
+        # only the plots of the saved comparison, which also validates name
+        if not j.exists() or args.name not in [
+            x.name for x in pykern.pkjson.load_any(j).value.plots
+        ]:
+            raise sirepo.util.NotFound(
+                f"impurity plot={args.name} material_id={args.material_id} model={args.model}"
+            )
+        return PKDict(image=list(d.join(f"{args.name}.png").read_binary()))
 
     async def _sim_pathway_analysis(self, args):
         """Isotopic pathway analysis of the material's layer in a model's run
@@ -521,6 +626,9 @@ class _CortexDb(pykern.pkasyncio.ActionLoop):
         return PKDict()
 
     def action_stat_image(self, arg, uid):
+        _check_output_access(arg, uid)
+        if not isinstance(arg.stat, str) or not _STAT_RE.search(arg.stat):
+            raise AssertionError(f"invalid stat={arg.stat!r}")
         # POSIT: check_for_sim_summary extracts the png of each stat from the
         # summary zip, named as written by template.cortex._save_summary_to_database
         p = sirepo.sim_api.cortex.material_db.cortexdb_path(
@@ -588,6 +696,7 @@ class _CortexDb(pykern.pkasyncio.ActionLoop):
         )
 
     def action_load_output_zip(self, arg, uid):
+        _check_output_access(arg, uid)
         d = sirepo.sim_api.cortex.material_db.cortexdb_path(
             arg.material_id, arg.modelName
         )
@@ -656,11 +765,41 @@ class _CortexDb(pykern.pkasyncio.ActionLoop):
         return None
 
 
-def _pathway_read(path, stamp):
-    """Read a saved pathway result or traces of a run
+def _check_output_access(arg, uid):
+    """The user may read the run's output: action_stat_image, action_load_output_zip
 
     Args:
-        path (py.path): in material_db.pathway_results_dir
+        arg (PKDict): material_id, is_public and modelName (a report of
+            template.cortex.SIM_VERSION)
+        uid (str): user
+    """
+    if arg.modelName not in sirepo.template.cortex.SIM_VERSION:
+        raise AssertionError(f"invalid modelName={arg.modelName!r}")
+    sirepo.sim_api.cortex.material_db.check_material_access(
+        arg.material_id, arg.get("is_public"), uid
+    )
+
+
+def _impurity_points(path):
+    """A saved impurity comparison plot's csv as a report's points
+
+    Args:
+        path (py.path): csv written by template.cortex._impurity_csv
+    Returns:
+        PKDict: x_points and plots (list of PKDict label and points)
+    """
+    p = sirepo.template.cortex.plot_from_csv(pykern.pkio.read_text(path))
+    return PKDict(
+        x_points=p.points[0],
+        plots=[PKDict(label=x, points=v) for x, v in zip(p.legend[1:], p.points[1:])],
+    )
+
+
+def _stamped_read(path, stamp):
+    """Read a saved result of a run, e.g. a pathway analysis or traces
+
+    Args:
+        path (py.path): e.g. in material_db.pathway_results_dir
         stamp (str): identifies the run
     Returns:
         object: what was saved for the run, or None if it wasn't
@@ -670,14 +809,14 @@ def _pathway_read(path, stamp):
     return None
 
 
-def _pathway_write(path, stamp, value):
-    """Save a pathway result or traces of a run
+def _stamped_write(path, stamp, value):
+    """Save a result of a run, e.g. a pathway analysis or traces
 
     The stamp is saved, because a compute may finish after another run is
-    imported, see `_pathway_read`.
+    imported, see `_stamped_read`.
 
     Args:
-        path (py.path): in material_db.pathway_results_dir
+        path (py.path): e.g. in material_db.pathway_results_dir
         stamp (str): identifies the run
         value (object): to save
     """
