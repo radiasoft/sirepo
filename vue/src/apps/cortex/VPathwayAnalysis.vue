@@ -10,10 +10,10 @@
                         v-model="metric"
                     >
                         <option
-                            v-for="m in METRICS"
-                            v-bind:key="m.value"
-                            v-bind:value="m.value"
-                        >{{ m.label }}</option>
+                            v-for="m in options.metrics"
+                            v-bind:key="m"
+                            v-bind:value="m"
+                        >{{ metricLabel(m) }}</option>
                     </select>
                 </div>
                 <div class="mb-3">
@@ -24,19 +24,25 @@
                         v-model="coolingSeconds"
                     >
                         <option
-                            v-for="c in COOLING_TIMES"
-                            v-bind:key="c.value"
-                            v-bind:value="c.value"
-                        >{{ c.label }}</option>
+                            v-for="c in options.coolingSeconds"
+                            v-bind:key="c"
+                            v-bind:value="c"
+                        >{{ coolingLabel(c) }}</option>
                     </select>
                 </div>
                 <div class="mb-3">
-                    <div class="form-label">Origins</div>
-                    <VTabs
-                        v-bind:items="ORIGINS"
-                        v-bind:pills="true"
+                    <label class="form-label" for="sr-pathway-origins">Origins</label>
+                    <select
+                        id="sr-pathway-origins"
+                        class="form-select"
                         v-model="origins"
-                    />
+                    >
+                        <option
+                            v-for="o in ORIGINS"
+                            v-bind:key="o.value"
+                            v-bind:value="o.value"
+                        >{{ o.label }}</option>
+                    </select>
                 </div>
                 <button
                     type="button"
@@ -49,8 +55,8 @@
                 <div v-if="error" class="text-danger mt-3">{{ error }}</div>
                 <div class="text-muted small mt-3">
                     Attributes the metric of the layer made of this material,
-                    at the time after shutdown, to the elements or nuclides in
-                    the layer before irradiation.
+                    at the time after shutdown, to the elements or nuclides the
+                    layer was made of.
                 </div>
             </VCortexCard>
         </div>
@@ -58,7 +64,7 @@
             <VCortexCard title="Origins">
                 <div v-if="isRunning">
                     <span class="bi bi-hourglass-split"></span>
-                    Analyzing...
+                    Analyzing, which may take a minute or two...
                 </div>
                 <div v-else-if="result">
                     <div class="mb-2">
@@ -67,38 +73,85 @@
                         {{ coolingLabel(result.coolingSeconds) }} after shutdown:
                         {{ formatValue(result.total) }} {{ result.units }}
                     </div>
-                    <div class="mb-2">
-                        Waste classification: {{ result.wasteClass }}
+                    <div v-if="tiers" class="mb-3">
+                        <div class="sr-tier-scale">
+                            <div
+                                v-for="(b, i) in tiers.bands"
+                                v-bind:key="b.label"
+                                class="sr-tier-band"
+                                v-bind:style="{ left: tierPosition(b.min) + '%', width: (tierPosition(tierMax(i)) - tierPosition(b.min)) + '%', background: b.color }"
+                                v-bind:title="b.label"
+                            >{{ b.label }}</div>
+                            <div
+                                class="sr-tier-marker"
+                                v-bind:style="{ left: tierPosition(result.total) + '%' }"
+                            ></div>
+                            <div
+                                class="sr-tier-marker-label small"
+                                v-bind:style="markerLabelStyle()"
+                            >{{ formatValue(result.total) }} {{ result.units }}</div>
+                        </div>
+                        <div class="sr-tier-ticks small text-muted">
+                            <span
+                                v-for="b in tiers.bands.slice(1)"
+                                v-bind:key="b.min"
+                                v-bind:style="{ left: tierPosition(b.min) + '%', top: b.tickRow ? '1.1rem' : 0 }"
+                            >{{ b.tick }}</span>
+                        </div>
+                        <div class="text-muted small">{{ tiers.caption }}</div>
+                    </div>
+                    <div v-if="result.wasteClass" class="mb-2">
+                        Waste classification (NRC, 10 CFR 61.55): {{ result.wasteClass }}
+                        <span v-if="WASTE_CLASSES[result.wasteClass]" class="text-muted">
+                            &mdash; {{ WASTE_CLASSES[result.wasteClass] }}
+                        </span>
                     </div>
                     <div class="fw-bold mt-3">Original components</div>
                     <div class="text-muted small">
                         The share of the {{ metricLabel(result.metric).toLowerCase() }}
                         that comes from each {{ result.byElement ? 'element' : 'nuclide' }}
-                        in the layer before irradiation.
+                        the layer was made of.
                     </div>
                     <table class="table table-sm">
                         <thead>
                             <tr>
                                 <th>{{ result.byElement ? 'Element' : 'Nuclide' }}</th>
+                                <th class="text-end">Mass</th>
                                 <th class="text-end">Contribution</th>
                                 <th class="text-end">{{ result.units || 'Value' }}</th>
                             </tr>
                         </thead>
                         <tbody>
                             <tr v-for="r in result.rows" v-bind:key="r.name">
-                                <td>{{ r.name }}</td>
+                                <td>
+                                    {{ r.name }}
+                                    <span v-if="isImpurity(r)" class="badge bg-warning-subtle text-warning-emphasis ms-1">impurity</span>
+                                </td>
+                                <td class="text-end">{{ formatComposition(r.composition) }}</td>
                                 <td class="text-end">{{ r.percent.toFixed(2) }}%</td>
-                                <td class="text-end">{{ formatValue(r.value) }}</td>
+                                <td class="text-end" v-bind:class="valueClass(r.value)">{{ formatValue(r.value) }}</td>
                             </tr>
                         </tbody>
                     </table>
+                    <div v-if="result.rows.some(isImpurity)" class="text-muted small mb-2">
+                        <span class="badge bg-warning-subtle text-warning-emphasis">impurity</span>
+                        under {{ IMPURITY.composition }}% of the layer's mass before
+                        irradiation, but at least {{ IMPURITY.factor }} times that share
+                        of the {{ metricLabel(result.metric).toLowerCase() }}.
+                    </div>
+                    <div v-if="result.untraced.percent >= 0.01" class="text-muted small mb-2">
+                        {{ result.untraced.percent.toFixed(2) }}% of the
+                        {{ metricLabel(result.metric).toLowerCase() }} comes from the
+                        smallest contributing radionuclides, which weren't traced
+                        to their origins.
+                    </div>
                     <div class="fw-bold mt-3">Radionuclides</div>
                     <div class="text-muted small">
                         The nuclides which carry the
                         {{ metricLabel(result.metric).toLowerCase() }}. Select one to
                         see how it was produced.
                     </div>
-                    <table class="table table-sm table-hover">
+                    <table class="table table-sm">
                         <thead>
                             <tr>
                                 <th>Nuclide</th>
@@ -109,47 +162,52 @@
                         <tbody>
                             <template v-for="r in result.radionuclides" v-bind:key="r.name">
                                 <tr
-                                    v-bind:class="{ 'sr-pathway-row': isNuclide(r.name), 'table-active': pathway.nuclide === r.name }"
+                                    v-bind:id="`sr-pathway-${r.name}`"
+                                    v-bind:class="{ 'sr-pathway-row': isNuclide(r.name), 'table-active': pathways[r.name] }"
                                     v-on:click="isNuclide(r.name) && selectNuclide(r.name)"
                                 >
                                     <td>
                                         <span
                                             v-if="isNuclide(r.name)"
                                             class="bi"
-                                            v-bind:class="pathway.nuclide === r.name ? 'bi-chevron-down' : 'bi-chevron-right'"
+                                            v-bind:class="pathways[r.name] ? 'bi-chevron-down' : 'bi-chevron-right'"
                                         ></span>
                                         {{ r.name }}
                                     </td>
                                     <td class="text-end">{{ r.percent.toFixed(2) }}%</td>
-                                    <td class="text-end">{{ formatValue(r.value) }}</td>
+                                    <td class="text-end" v-bind:class="valueClass(r.value)">{{ formatValue(r.value) }}</td>
                                 </tr>
-                                <tr v-if="pathway.nuclide === r.name">
+                                <tr v-if="pathways[r.name]">
                                     <td colspan="3" class="ps-4">
-                                        <div v-if="pathway.isLoading">
+                                        <div v-if="pathways[r.name].isLoading">
                                             <span class="bi bi-hourglass-split"></span>
                                             Tracing...
                                         </div>
-                                        <div v-else-if="pathway.error" class="text-danger">
-                                            {{ pathway.error }}
+                                        <div v-else-if="pathways[r.name].error" class="text-danger">
+                                            {{ pathways[r.name].error }}
                                         </div>
-                                        <div v-else-if="pathway.result">
+                                        <div v-else-if="pathways[r.name].result">
                                             <div>
                                                 <b>Produced from:</b>
-                                                {{ formatOrigins(pathway.result.origins) }}
+                                                {{ formatOrigins(pathways[r.name].result.origins) }}
                                             </div>
-                                            <div v-if="pathway.result.chain.length > 1">
+                                            <div v-if="pathways[r.name].result.chain.length > 1">
                                                 <b>Main pathway:</b>
                                                 <template
-                                                    v-for="(c, i) in pathway.result.chain"
+                                                    v-for="(c, i) in pathways[r.name].result.chain"
                                                     v-bind:key="i"
                                                 >
                                                     <span v-if="c.channel" class="text-muted">
-                                                        &rarr; {{ channelLabel(c.channel) }} &rarr;
+                                                        &rarr; {{ channel(c.channel).label }} &rarr;
                                                     </span>
                                                     {{ c.name }}
                                                 </template>
+                                                <VTooltip
+                                                    class="text-muted ms-1"
+                                                    v-bind:tooltip="chainDescription(pathways[r.name].result.chain)"
+                                                />
                                             </div>
-                                            <div v-else-if="pathway.result.chain.length">
+                                            <div v-else-if="pathways[r.name].result.chain.length">
                                                 In the material from the start.
                                             </div>
                                         </div>
@@ -158,6 +216,11 @@
                             </template>
                         </tbody>
                     </table>
+                    <div v-if="channelsShown.length" class="text-muted small mb-2">
+                        <div v-for="c in channelsShown" v-bind:key="c.label">
+                            <b>{{ c.label }}</b> {{ c.description }}
+                        </div>
+                    </div>
                     <div v-if="result.skipped.length" class="text-muted small">
                         Not traced: {{ result.skipped.join(', ') }}
                     </div>
@@ -172,9 +235,10 @@
 
 <script setup>
  import VCortexCard from '@/apps/cortex/VCortexCard.vue';
- import VTabs from '@/components/VTabs.vue';
+ import VTooltip from '@/components/VTooltip.vue';
  import { db } from '@/apps/cortex/db.js';
- import { reactive, ref, watch } from 'vue';
+ import { TIERS, WASTE_CLASSES, YEAR, coolingLabel, tierValueClass } from '@/apps/cortex/tiers.js';
+ import { computed, nextTick, reactive, ref, watch } from 'vue';
  import { useRoute } from 'vue-router';
  import { util } from '@/services/util.js';
 
@@ -182,64 +246,92 @@
      materialId: String,
      // report name, e.g. hcpbSlabAnimation
      neutronics: String,
+     // the summary's pathway: coolingSeconds and metrics, see
+     // sirepo.template.cortex.pathway_options
+     options: Object,
+     // an analysis to run, from VLayerFindings: metric, coolingSeconds and
+     // nuclide, which is expanded and scrolled to
+     request: Object,
  });
 
- const DAY = 24 * 3600;
- // POSIT: sirepo.template.cortex _SECONDS_PER_YEAR
- const YEAR = 365 * DAY;
- // POSIT: sirepo.template.cortex _PATHWAY_COOLING_SECONDS
- const COOLING_TIMES = [
-     { value: DAY, label: '1 day' },
-     { value: 7 * DAY, label: '1 week' },
-     { value: YEAR / 12, label: '1 month' },
-     { value: YEAR, label: '1 year' },
-     { value: 10 * YEAR, label: '10 years' },
-     { value: 100 * YEAR, label: '100 years' },
-     { value: 1000 * YEAR, label: '1000 years' },
- ];
- // POSIT: sirepo.template.cortex _PATHWAY_METRICS
- const METRICS = [
-     { value: 'activity', label: 'Activity' },
-     { value: 'decay_heat', label: 'Decay Heat' },
-     { value: 'contact_dose', label: 'Contact Dose Rate' },
-     { value: 'waste_disposal_rating', label: 'Waste Disposal Rating' },
- ];
+ // reactions and decays which produce a nuclide in a pathway, by the depletion
+ // chain's reaction or decay type
+ const CHANNELS = {
+     '(n,gamma)': { label: '(n,γ)', description: 'neutron capture, emitting a gamma ray' },
+     '(n,2n)': { label: '(n,2n)', description: 'neutron in, two neutrons out' },
+     '(n,3n)': { label: '(n,3n)', description: 'neutron in, three neutrons out' },
+     '(n,4n)': { label: '(n,4n)', description: 'neutron in, four neutrons out' },
+     '(n,p)': { label: '(n,p)', description: 'neutron in, proton out' },
+     '(n,a)': { label: '(n,α)', description: 'neutron in, alpha particle out' },
+     fission: { label: 'fission', description: 'neutron-induced fission' },
+     alpha: { label: 'α', description: 'alpha decay' },
+     'beta-': { label: 'β⁻', description: 'beta-minus decay' },
+     'beta-,alpha': { label: 'β⁻,α', description: 'beta-minus decay, then alpha emission' },
+     'beta-,beta-': { label: 'β⁻β⁻', description: 'double beta-minus decay' },
+     'beta-,n': { label: 'β⁻,n', description: 'beta-minus decay, then neutron emission' },
+     'ec/beta+': { label: 'EC/β⁺', description: 'electron capture or beta-plus decay' },
+     IT: { label: 'IT', description: 'isomeric transition, from an excited state' },
+ };
+ // labels of sirepo.template.cortex _PATHWAY_METRICS, which the summary's
+ // pathway options list
+ const METRIC_LABELS = {
+     activity: 'Activity',
+     contact_dose: 'Contact Dose Rate',
+     decay_heat: 'Decay Heat',
+     waste_disposal_rating: 'Waste Disposal Rating',
+ };
  const ORIGINS = [
      { value: 'element', label: 'Elements' },
      { value: 'nuclide', label: 'Nuclides' },
  ];
+ // largest radionuclides whose pathways are expanded with a new result
+ const PATHWAYS_EXPANDED = 3;
+ // an origin which is a small part of the layer, but a large part of the metric
+ const IMPURITY = { composition: 1, factor: 10, percent: 1 };
  // waste classification, the time of the summary's activity and decay heat
  const coolingSeconds = ref(100 * YEAR);
  const error = ref('');
  const isRunning = ref(false);
- const metric = ref(METRICS[0].value);
+ const metric = ref(props.options.metrics[0]);
  const origins = ref(ORIGINS[0].value);
- // production pathway of the selected radionuclide of result
- const pathway = reactive({ nuclide: null, isLoading: false, error: '', result: null });
+ // production pathway of each expanded radionuclide of result, by name:
+ // isLoading, error and result
+ const pathways = reactive({});
  const result = ref(null);
  const route = useRoute();
  // a public (featured) material is viewed by its id, not the owner's sim
  const isPublic = route.name === 'view';
 
- // decay channels in the depletion chain
- const channelLabel = (channel) => ({
-     alpha: 'α',
-     beta: 'β⁻',
-     'beta-': 'β⁻',
-     'beta+': 'β⁺',
-     ec: 'EC',
-     'ec/beta+': 'EC/β⁺',
- }[channel] || channel);
+ // label and description of a reaction or decay in a pathway
+ const channel = (name) => CHANNELS[name] || { label: name, description: name };
 
- // the time of the depletion step used, which may differ from the one selected
- const coolingLabel = (seconds) => {
-     const c = COOLING_TIMES.find((c) => Math.abs(c.value - seconds) < 1);
-     if (c) {
-         return c.label;
+ // reactions and decays in a pathway, each once, in order
+ const chainChannels = (chain) => [
+     ...new Set(chain.filter((c) => c.channel).map((c) => c.channel)),
+ ].map(channel);
+
+ // tooltip of a pathway's info icon, each reaction and decay
+ const chainDescription = (chain) => chainChannels(chain)
+     .map((c) => `${c.label}: ${c.description}`)
+     .join('; ');
+
+ // legend of the reactions and decays in the expanded pathways
+ const channelsShown = computed(() => {
+     const rv = {};
+     for (const p of Object.values(pathways)) {
+         for (const c of chainChannels(p.result?.chain || [])) {
+             rv[c.label] = c;
+         }
      }
-     return seconds < YEAR
-         ? `${(seconds / DAY).toPrecision(3)} days`
-         : `${(seconds / YEAR).toPrecision(3)} years`;
+     return Object.values(rv).sort((a, b) => a.label.localeCompare(b.label));
+ });
+
+ // percent of the layer's mass, small ones to two significant digits
+ const formatComposition = (percent) => {
+     if (percent == null) {
+         return '';
+     }
+     return (percent >= 0.01 ? percent.toFixed(2) : percent.toPrecision(2)) + '%';
  };
 
  const formatOrigins = (origins) => {
@@ -251,37 +343,58 @@
 
  const formatValue = (value) => util.formatExponential(value) || '0';
 
+ const isImpurity = (row) => row.composition != null
+     && row.composition < IMPURITY.composition
+     && row.percent >= IMPURITY.percent
+     && row.percent >= IMPURITY.factor * row.composition;
+
  // the row which sums the rest isn't a nuclide
  const isNuclide = (name) => name !== 'Other';
 
  // POSIT: the material names in slab.py.jinja's cell_material_map.csv
  const layerLabel = (layer) => layer.replace(/_/g, ' ');
 
- const metricLabel = (value) => METRICS.find((m) => m.value === value).label;
+ // the label of the total above its marker, kept within the scale at its ends
+ const markerLabelStyle = () => {
+     const p = tierPosition(result.value.total);
+     return {
+         left: p + '%',
+         transform: `translateX(${p < 10 ? 0 : p > 90 ? -100 : -50}%)`,
+     };
+ };
+
+ const metricLabel = (value) => METRIC_LABELS[value] || value;
 
  const run = async () => {
      error.value = '';
      isRunning.value = true;
+     // the model whose result this is, see the props.neutronics watch
+     const n = props.neutronics;
      try {
-         const b = origins.value === 'element';
          const r = await db.pathwayAnalysis(
              props.materialId,
              isPublic,
-             props.neutronics,
+             n,
              metric.value,
-             b,
+             origins.value === 'element',
              coolingSeconds.value,
          );
+         // another model may have been selected while this one was analyzed
+         if (props.neutronics !== n) {
+             return;
+         }
          if (r.error) {
              error.value = r.error;
              result.value = null;
              return;
          }
-         r.byElement = b;
-         // the nuclide pathways are for the same time as the result
-         r.coolingRequest = coolingSeconds.value;
          resetPathway();
          result.value = r;
+         for (const x of r.radionuclides.slice(0, PATHWAYS_EXPANDED)) {
+             if (r.pathways[x.name]) {
+                 pathways[x.name] = { isLoading: false, error: '', result: r.pathways[x.name] };
+             }
+         }
      }
      catch (e) {
          error.value = 'Unable to run the analysis, please try again';
@@ -293,17 +406,27 @@
  };
 
  const resetPathway = () => {
-     Object.assign(pathway, { nuclide: null, isLoading: false, error: '', result: null });
+     for (const k of Object.keys(pathways)) {
+         delete pathways[k];
+     }
  };
 
  const selectNuclide = async (nuclide) => {
-     if (pathway.nuclide === nuclide) {
-         resetPathway();
+     if (pathways[nuclide]) {
+         delete pathways[nuclide];
          return;
      }
-     resetPathway();
-     pathway.nuclide = nuclide;
-     pathway.isLoading = true;
+     // traced by the analysis
+     if (result.value.pathways[nuclide]) {
+         pathways[nuclide] = { isLoading: false, error: '', result: result.value.pathways[nuclide] };
+         return;
+     }
+     pathways[nuclide] = { isLoading: true, error: '', result: null };
+     // the reactive entry, which is replaced if the nuclide is collapsed and
+     // expanded again, or removed with the result
+     const p = pathways[nuclide];
+     // is the reply still for an expanded nuclide of this result
+     const isCurrent = () => pathways[nuclide] === p;
      try {
          const r = await db.pathwayNuclide(
              props.materialId,
@@ -312,27 +435,58 @@
              nuclide,
              result.value.coolingRequest,
          );
-         // another nuclide may have been selected while this one was traced
-         if (pathway.nuclide !== nuclide) {
+         if (! isCurrent()) {
              return;
          }
          if (r.error) {
-             pathway.error = r.error;
+             p.error = r.error;
              return;
          }
-         pathway.result = r;
+         p.result = r;
      }
      catch (e) {
-         if (pathway.nuclide === nuclide) {
-             pathway.error = 'Unable to trace the nuclide, please try again';
+         if (isCurrent()) {
+             p.error = 'Unable to trace the nuclide, please try again';
          }
      }
      finally {
-         if (pathway.nuclide === nuclide) {
-             pathway.isLoading = false;
-         }
+         p.isLoading = false;
      }
  };
+
+ // end of a band of tiers
+ const tierMax = (index) => tiers.value.bands[index + 1]?.min ?? tiers.value.max;
+
+ // percent along the log scale of tiers, clamped to it
+ const tierPosition = (value) => {
+     const t = tiers.value;
+     const v = Math.min(Math.max(value, t.min), t.max);
+     return 100 * Math.log10(v / t.min) / Math.log10(t.max / t.min);
+ };
+
+ // tiers of the result's metric, if it has them
+ const tiers = computed(() => TIERS[result.value?.metric]);
+
+ // a value's muted background by its tier, none for the first
+ const valueClass = (value) => tierValueClass(tiers.value, value);
+
+ watch(() => props.request, async (request) => {
+     if (! request || isRunning.value) {
+         return;
+     }
+     metric.value = request.metric;
+     coolingSeconds.value = request.coolingSeconds;
+     await run();
+     const n = request.nuclide;
+     if (! (n && result.value && result.value.radionuclides.some((r) => r.name === n))) {
+         return;
+     }
+     if (! pathways[n]) {
+         selectNuclide(n);
+     }
+     await nextTick();
+     document.getElementById(`sr-pathway-${n}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+ });
 
  watch(() => props.neutronics, () => {
      error.value = '';
@@ -344,5 +498,45 @@
 <style scoped>
  .sr-pathway-row {
      cursor: pointer;
+ }
+ .sr-tier-band {
+     color: white;
+     font-size: 0.8rem;
+     height: 100%;
+     line-height: 1.5rem;
+     opacity: 0.8;
+     overflow: hidden;
+     position: absolute;
+     text-align: center;
+     text-overflow: ellipsis;
+     white-space: nowrap;
+ }
+ .sr-tier-marker {
+     background: black;
+     height: 2.1rem;
+     position: absolute;
+     top: -0.3rem;
+     transform: translateX(-50%);
+     width: 3px;
+ }
+ .sr-tier-marker-label {
+     bottom: calc(100% + 0.3rem);
+     font-weight: bold;
+     position: absolute;
+     white-space: nowrap;
+ }
+ .sr-tier-scale {
+     height: 1.5rem;
+     margin-top: 1.6rem;
+     position: relative;
+ }
+ .sr-tier-ticks {
+     height: 2.3rem;
+     position: relative;
+ }
+ .sr-tier-ticks span {
+     position: absolute;
+     transform: translateX(-50%);
+     white-space: nowrap;
  }
 </style>

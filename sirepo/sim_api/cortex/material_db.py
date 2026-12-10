@@ -34,6 +34,9 @@ _OLD_PROPERTY_COLUMNS = PKDict(
     neutron_fluence_1_cm2="Neutron Fluence [1/cm²]",
 )
 
+#: saved pathway analysis results of a run, see `pathway_results_dir`
+_PATHWAY_RESULTS_DIR = "pathway"
+
 # POSIT: public materials show the results of this report, see VOverview.vue
 _PUBLIC_MODEL = DEFAULT_LIST_MODEL
 
@@ -600,6 +603,9 @@ def load_summary(material_id, is_public, uid):
                 continue
             if not sirepo.template.cortex.report_is_listed(r.stat):
                 continue
+            # only compared by sim_api.cortex._sim_impurity_comparison
+            if sirepo.template.cortex.report_parts(r.model).impurity:
+                continue
             p = plot_csv_path(r.material_id, r.model, r.stat)
             # POSIT: sim_api.cortex.check_for_sim_summary writes the csv after
             # the plot row and the png, so it may be missing (or failed to be
@@ -623,7 +629,12 @@ def load_summary(material_id, is_public, uid):
                 summary, ("completed", "version")
             ).pkupdate(
                 current_version=sirepo.template.cortex.SIM_VERSION[summary["model"]],
-                pathway=pathway_paths(material_id, summary["model"]) is not None,
+                # the run's pathway analysis options, if it has the inputs
+                pathway=(
+                    sirepo.template.cortex.pathway_options()
+                    if pathway_paths(material_id, summary["model"])
+                    else None
+                ),
                 results=_layer_summary_rows(session, summary["model"]),
             )
         return r
@@ -700,6 +711,21 @@ def pathway_paths(material_id, model):
         }
     )
     return rv if all(p.exists() for p in rv.values()) else None
+
+
+def pathway_results_dir(material_id, model):
+    """Directory of a run's saved pathway analysis results
+
+    sim_api.cortex saves each result the first time it is computed, and
+    check_for_sim_summary removes the directory when a run is imported.
+
+    Args:
+        material_id (int or str): material
+        model (str): report name, e.g. wcllSlabAnimation
+    Returns:
+        py.path: directory, which may not exist
+    """
+    return cortexdb_path(material_id, model, _PATHWAY_RESULTS_DIR)
 
 
 def plot_csv_path(material_id, model, stat):

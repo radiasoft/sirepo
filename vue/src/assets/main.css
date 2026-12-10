@@ -247,3 +247,13 @@ body {
 a {
   text-decoration: none;
 }
+/* cortex: a value's muted background by its tier, see apps/cortex/tiers.js */
+.sr-tier-value-1 {
+  --bs-table-bg: rgba(218, 165, 32, 0.2);
+}
+.sr-tier-value-2 {
+  --bs-table-bg: rgba(255, 140, 0, 0.2);
+}
+.sr-tier-value-3 {
+  --bs-table-bg: rgba(214, 39, 40, 0.2);
+}
