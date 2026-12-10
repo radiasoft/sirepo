@@ -163,6 +163,7 @@
         v-bind:neutronics="neutronics"
         v-bind:options="simSummary.pathway"
         v-bind:request="pathwayRequest"
+        v-bind:isActive="activeTab() === PATHWAY_TAB"
     />
 </template>
 
@@ -417,11 +418,11 @@
 
  const visibleTabs = () => {
      const rv = [...new Set(Object.keys(reportsBySection).map(s => sections[s].tab))];
-     if (hasImpurities()) {
-         rv.push(IMPURITY_TAB);
-     }
      if (hasPathway()) {
          rv.push(PATHWAY_TAB);
+     }
+     if (hasImpurities()) {
+         rv.push(IMPURITY_TAB);
      }
      return rv;
  };
