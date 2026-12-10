@@ -43,6 +43,7 @@
         "composition_density": null,
         "density": 7.82,
         "density_units": "g/cm\u00b3",
+        "impurity_runs": [],
         "is_atom_pct": false,
         "is_plasma_facing": false,
         "is_public": null,

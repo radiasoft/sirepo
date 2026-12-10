@@ -250,21 +250,40 @@ class API(sirepo.quest.API):
     def cortex_db_done(self, result):
         self.__loop.call_soon_threadsafe(self.__result.put_nowait, result)
 
-    def _impurity_layer(self, args):
-        """Authorize the user to the material, and its layer in the slab
+    def _impurity_material(self, args):
+        """Authorize the user to the material, and what the comparison reads
 
         Args:
             args (PKDict): material_id, is_public, model (one of
                 template.cortex.NEUTRONICS_REPORTS)
         Returns:
-            str: key of template.cortex impurity_comparison_files' layer
+            PKDict: layer (key of template.cortex impurity_comparison_files'
+                layer) and reports (by max and min: the run's report, the
+                material's own for max if template.cortex.impurity_runs
+                doesn't need one)
         """
         if args.model not in sirepo.template.cortex.NEUTRONICS_REPORTS:
             raise AssertionError(f"invalid model={args.model}")
         d = sirepo.sim_api.cortex.material_db.material_detail(
             args.material_id, args.is_public, self.auth.logged_in_user()
         )
-        return sirepo.template.cortex.material_layer(d.is_plasma_facing)
+        r = sirepo.template.cortex.impurity_runs(
+            [(c.target_pct, c.min_pct, c.max_pct) for c in d.components]
+        )
+        return PKDict(
+            layer=sirepo.template.cortex.material_layer(d.is_plasma_facing),
+            reports=PKDict(
+                (
+                    i,
+                    (
+                        sirepo.template.cortex.impurity_report(args.model, i)
+                        if i in r
+                        else args.model
+                    ),
+                )
+                for i in ("max", "min")
+            ),
+        )
 
     async def _pathway_compute(self, method, args, compute_args, key):
         """Run a pathway analysis method of template.cortex on an agent
@@ -428,7 +447,8 @@ class API(sirepo.quest.API):
                 and plots: label and points of each curve; the image is
                 `_sim_impurity_image`), or error
         """
-        layer = self._impurity_layer(args)
+        a = self._impurity_material(args)
+        layer = a.layer
         f = sirepo.template.cortex.impurity_comparison_files(layer)
         p = PKDict(
             (
@@ -437,24 +457,28 @@ class API(sirepo.quest.API):
                     (
                         k,
                         sirepo.sim_api.cortex.material_db.cortexdb_path(
-                            args.material_id,
-                            sirepo.template.cortex.impurity_report(args.model, i),
-                            v,
+                            args.material_id, r, v
                         ),
                     )
                     for k, v in f.items()
                 ),
             )
-            for i in ("max", "min")
+            for i, r in a.reports.items()
         )
         for i, v in p.items():
+            # POSIT: VImpurities.vue RUNS titles
+            n = (
+                "the material's simulation"
+                if a.reports[i] == args.model
+                else f"the {'Max' if i == 'max' else 'No'} Impurities simulation"
+            )
             if not any(x.exists() for x in v.values()):
-                return PKDict(error="Run the impurity simulations to compare them")
+                return PKDict(error=f"Run {n} to compare them")
             if m := [x for x in v.values() if not x.exists()]:
                 # the run completed, but its output doesn't have the plot
                 pkdlog("missing impurity comparison files={}", m)
                 return PKDict(
-                    error=f"The {i} impurity run has no {m[0].basename}, run it again"
+                    error=f"{n[0].upper()}{n[1:]} has no {m[0].basename}, run it again"
                 )
         # an import rewrites a run's files, so their times identify the runs
         s = "-".join(
@@ -520,7 +544,7 @@ class API(sirepo.quest.API):
         Returns:
             PKDict: image (png bytes as a list, as action_stat_image)
         """
-        self._impurity_layer(args)
+        self._impurity_material(args)
         d = sirepo.sim_api.cortex.material_db.impurity_results_dir(
             args.material_id, args.model
         )

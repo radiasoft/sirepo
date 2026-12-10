@@ -153,7 +153,8 @@
         v-bind:materialId="materialId"
         v-bind:neutronics="neutronics"
         v-bind:components="components"
-        v-bind:runs="impurityRuns"
+        v-bind:runs="comparedRuns"
+        v-bind:impurityRuns="impurityRuns"
         v-bind:isActive="activeTab() === IMPURITY_TAB"
         v-on:simCompleted="loadAndRebuild()"
     />
@@ -194,6 +195,10 @@
      // the material's components: material_component_name, target_pct, min_pct,
      // max_pct and impurity_role (impurity, balance or null)
      components: Array,
+     // impurity runs the material needs: max and min, or only min when its
+     // own run has the impurities at their max, see
+     // sirepo.template.cortex impurity_runs
+     impurityRuns: { type: Array, default: () => ['max', 'min'] },
      neutronics: String,
  });
  const reportsBySection = reactive({});
@@ -228,8 +233,8 @@
  // in the url by its key, e.g. waste-dose-rate, which activeTab() checks is visible
  const selectedTabKey = useRouteQuery('tab', '');
  const simSummary = ref(null);
- // summary sims of the report's impurity runs: max and min
- const impurityRuns = ref({});
+ // summary sims compared by the Impurities tab: max and min
+ const comparedRuns = ref({});
 
  const downloadOutputZip = async () => {
      downloadError.value = '';
@@ -280,11 +285,14 @@
      selectTab(PATHWAY_TAB);
  };
 
- // a viewer of a public material can't run them, so only once they have run
+ // after the material's run, as the other tabs, which the comparison may use
+ // as its max run; a viewer of a public material can't run the impurity runs,
+ // so only once they have run
  const hasImpurities = () => Boolean(
-     props.components
+     simSummary.value
+         && props.components
          && props.components.some((c) => c.impurity_role === 'impurity')
-         && (! isViewing() || (impurityRuns.value.max && impurityRuns.value.min))
+         && (! isViewing() || (comparedRuns.value.max && comparedRuns.value.min))
  );
 
  const hasPathway = () => Boolean(simSummary.value && simSummary.value.pathway);
@@ -375,17 +383,21 @@
      }
      hasPlots.value = Boolean(Object.keys(reportsBySection).length);
      simSummary.value = summary.sim[props.neutronics];
-     setImpurityRuns();
+     setComparedRuns();
      isReady.value = true;
      // does not await for images images to load
      rebuildCounter += 1;
      loadImages(rebuildCounter);
  };
 
- const setImpurityRuns = () => {
-     impurityRuns.value = {
-         max: summary?.sim[impurityReport(props.neutronics, 'max')],
-         min: summary?.sim[impurityReport(props.neutronics, 'min')],
+ // the material's own run is the max one if it isn't needed
+ const setComparedRuns = () => {
+     const r = (i) => props.impurityRuns.includes(i)
+         ? impurityReport(props.neutronics, i)
+         : props.neutronics;
+     comparedRuns.value = {
+         max: summary?.sim[r('max')],
+         min: summary?.sim[r('min')],
      };
  };
 
@@ -447,7 +459,7 @@
          summary = s;
          if (o && n && o[0] === n[0]) {
              // only an impurity run changed
-             setImpurityRuns();
+             setComparedRuns();
              return;
          }
          await rebuildReports();

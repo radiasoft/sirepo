@@ -369,14 +369,11 @@ def format_material_detail(material_id, is_public, uid):
             p for p in m.properties if not p.property_name.startswith("composition")
         ],
     )
-    for c, r in zip(
-        res.components,
-        sirepo.template.cortex.impurity_roles(
-            [(c.target_pct, c.min_pct, c.max_pct) for c in res.components]
-        ),
-    ):
+    x = [(c.target_pct, c.min_pct, c.max_pct) for c in res.components]
+    for c, r in zip(res.components, sirepo.template.cortex.impurity_roles(x)):
         c.material_component_name = c.material_component_name.capitalize()
         c.impurity_role = r
+    res.impurity_runs = sirepo.template.cortex.impurity_runs(x)
     for p in m.properties:
         if "vals" in p and len(p.vals):
             _add_property_values(p)

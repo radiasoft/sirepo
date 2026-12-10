@@ -119,6 +119,16 @@ def test_impurity_components():
     )
     pkunit.pkeq(["impurity"], r([(100.0, 0.0, 100.0)]))
     pkunit.pkeq([], r([]))
+    # the material's run has the impurities at their max unless a target isn't
+    r = sirepo.template.cortex.impurity_runs
+    # Mn and Si at their max, the default target
+    x = [(65.65, None, None), (34.0, 30.0, 40.0), (0.25, 0.0, 0.25), (0.1, 0.0, 0.1)]
+    pkunit.pkeq(["min"], r(x))
+    x[2] = (0.15, 0.0, 0.25)
+    pkunit.pkeq(["max", "min"], r(x))
+    # a component with a range above 0 isn't an impurity, so its target is
+    pkunit.pkeq(["min"], r([(50.0, None, None), (49.0, 40.0, 60.0), (1.0, 0.0, 1.0)]))
+    pkunit.pkeq([], r([(100.0, None, None)]))
 
 
 def test_material_definition(monkeypatch):

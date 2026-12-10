@@ -653,6 +653,29 @@ def impurity_roles(components):
     return rv
 
 
+def impurity_runs(components):
+    """Impurity runs a material needs for the comparison
+
+    The max run is needed only if an impurity's percent isn't its max. When
+    every one is (the import's default target for a min of 0), the material's
+    own run has the impurities at their max, and the comparison uses it.
+
+    Args:
+        components (list): (percent, min, max) of each component, as
+            `impurity_roles`
+    Returns:
+        list: max and min, only min, or empty if there are no impurities
+    """
+    x = [
+        c[0] == c[2]
+        for c, r in zip(components, impurity_roles(components))
+        if r == "impurity"
+    ]
+    if not x:
+        return []
+    return ["min"] if all(x) else ["max", "min"]
+
+
 def material_layer(is_plasma_facing):
     """The material's layer in the slab
 

@@ -4,7 +4,7 @@
         <div class="row">
             <div class="col-lg-4">
                 <VCortexCard
-                    v-for="r in RUNS"
+                    v-for="r in RUNS.filter((x) => impurityRuns.includes(x.impurity))"
                     v-bind:key="r.impurity"
                     v-bind:title="r.title"
                 >
@@ -32,6 +32,10 @@
                         them;
                         <template v-if="balance">{{ balance }} takes up the difference.</template>
                         <template v-else>the material has no other component to take up the difference.</template>
+                        <template v-if="! impurityRuns.includes('max')">
+                            They're at their maximum in the material's own
+                            simulation, so it is compared with no impurities.
+                        </template>
                     </div>
                     <table class="table table-sm">
                         <thead>
@@ -59,7 +63,9 @@
                     <div v-else-if="! plots.length" class="text-muted">
                         {{ isViewing()
                             ? 'The impurity simulations have not been run.'
-                            : 'Run both impurity simulations to compare them.' }}
+                            : impurityRuns.includes('max')
+                                ? 'Run both impurity simulations to compare them.'
+                                : 'Run the material\'s simulation and the No Impurities simulation to compare them.' }}
                     </div>
                     <div v-for="(classes, k) in classesByWaste" v-bind:key="k" class="mb-3">
                         <div class="fw-bold">{{ classes.title }}</div>
@@ -143,8 +149,11 @@
      // the material's components: material_component_name, target_pct, min_pct,
      // max_pct and impurity_role (impurity, balance or null)
      components: Array,
-     // summary sims of the impurity reports: max and min, undefined if not run
+     // summary sims compared: max (the material's own run if impurityRuns
+     // doesn't have max) and min, undefined if not run
      runs: Object,
+     // impurity runs the material needs, see VNeutronics.vue
+     impurityRuns: { type: Array, default: () => ['max', 'min'] },
      // the tab is shown; the runs are only compared then, on an agent
      isActive: Boolean,
  });
