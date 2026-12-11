@@ -125,7 +125,7 @@
                             <tr v-for="r in result.rows" v-bind:key="r.name">
                                 <td>
                                     {{ r.name }}
-                                    <span v-if="isImpurity(r)" class="badge bg-warning-subtle text-warning-emphasis ms-1">impurity</span>
+                                    <span v-if="isHighImpact(r)" class="badge bg-warning-subtle text-warning-emphasis ms-1">high impact</span>
                                 </td>
                                 <td class="text-end">{{ formatComposition(r.composition) }}</td>
                                 <td class="text-end">{{ r.percent.toFixed(2) }}%</td>
@@ -133,11 +133,12 @@
                             </tr>
                         </tbody>
                     </table>
-                    <div v-if="result.rows.some(isImpurity)" class="text-muted small mb-2">
-                        <span class="badge bg-warning-subtle text-warning-emphasis">impurity</span>
-                        under {{ IMPURITY.composition }}% of the layer's mass before
-                        irradiation, but at least {{ IMPURITY.factor }} times that share
-                        of the {{ metricLabel(result.metric).toLowerCase() }}.
+                    <div v-if="result.rows.some(isHighImpact)" class="text-muted small mb-2">
+                        <span class="badge bg-warning-subtle text-warning-emphasis">high impact</span>
+                        a low concentration with a large effect: under
+                        {{ HIGH_IMPACT.composition }}% of the layer's mass before
+                        irradiation, but at least {{ HIGH_IMPACT.factor }} times that
+                        share of the {{ metricLabel(result.metric).toLowerCase() }}.
                     </div>
                     <div v-if="result.untraced.percent >= 0.01" class="text-muted small mb-2">
                         {{ result.untraced.percent.toFixed(2) }}% of the
@@ -252,6 +253,8 @@
      // an analysis to run, from VLayerFindings: metric, coolingSeconds and
      // nuclide, which is expanded and scrolled to
      request: Object,
+     // the tab is shown, which runs the analysis if it has no result
+     isActive: Boolean,
  });
 
  // reactions and decays which produce a nuclide in a pathway, by the depletion
@@ -286,13 +289,16 @@
  ];
  // largest radionuclides whose pathways are expanded with a new result
  const PATHWAYS_EXPANDED = 3;
- // an origin which is a small part of the layer, but a large part of the metric
- const IMPURITY = { composition: 1, factor: 10, percent: 1 };
+ // an origin with a high impact at a low concentration: a small part of the
+ // layer, but a large part of the metric. Not the Impurities tab's impurities,
+ // which are the components with a minimum of 0.
+ const HIGH_IMPACT = { composition: 1, factor: 10, percent: 1 };
  // waste classification, the time of the summary's activity and decay heat
  const coolingSeconds = ref(100 * YEAR);
  const error = ref('');
  const isRunning = ref(false);
- const metric = ref(props.options.metrics[0]);
+ // run when the tab is first shown, with 100 years and Elements
+ const metric = ref(props.options.metrics.includes('activity') ? 'activity' : props.options.metrics[0]);
  const origins = ref(ORIGINS[0].value);
  // production pathway of each expanded radionuclide of result, by name:
  // isLoading, error and result
@@ -343,10 +349,10 @@
 
  const formatValue = (value) => util.formatExponential(value) || '0';
 
- const isImpurity = (row) => row.composition != null
-     && row.composition < IMPURITY.composition
-     && row.percent >= IMPURITY.percent
-     && row.percent >= IMPURITY.factor * row.composition;
+ const isHighImpact = (row) => row.composition != null
+     && row.composition < HIGH_IMPACT.composition
+     && row.percent >= HIGH_IMPACT.percent
+     && row.percent >= HIGH_IMPACT.factor * row.composition;
 
  // the row which sums the rest isn't a nuclide
  const isNuclide = (name) => name !== 'Other';
@@ -470,10 +476,29 @@
  // a value's muted background by its tier, none for the first
  const valueClass = (value) => tierValueClass(tiers.value, value);
 
- watch(() => props.request, async (request) => {
-     if (! request || isRunning.value) {
+ watch(() => props.neutronics, () => {
+     error.value = '';
+     resetPathway();
+     result.value = null;
+ });
+
+ // the last request run, so showing the tab again doesn't rerun it
+ let lastRequest = null;
+
+ // a findings' link's request, or else the selected analysis when the tab is
+ // shown without a result (first visit, or another model)
+ watch(() => [props.isActive, props.request, props.neutronics], async () => {
+     if (! props.isActive || isRunning.value) {
          return;
      }
+     const request = props.request;
+     if (! request || request === lastRequest) {
+         if (! result.value && ! error.value) {
+             await run();
+         }
+         return;
+     }
+     lastRequest = request;
      metric.value = request.metric;
      coolingSeconds.value = request.coolingSeconds;
      await run();
@@ -486,13 +511,7 @@
      }
      await nextTick();
      document.getElementById(`sr-pathway-${n}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
- });
-
- watch(() => props.neutronics, () => {
-     error.value = '';
-     resetPathway();
-     result.value = null;
- });
+ }, { immediate: true });
 </script>
 
 <style scoped>

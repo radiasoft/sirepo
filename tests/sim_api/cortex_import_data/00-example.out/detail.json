@@ -3,6 +3,7 @@
         "can_be_public": false,
         "components": [
             {
+                "impurity_kind": null,
                 "material_component_id": 1002,
                 "material_component_name": "C",
                 "material_id": 1001,
@@ -11,6 +12,7 @@
                 "target_pct": 0.11
             },
             {
+                "impurity_kind": null,
                 "material_component_id": 2002,
                 "material_component_name": "Cr",
                 "material_id": 1001,
@@ -19,6 +21,7 @@
                 "target_pct": 9.0
             },
             {
+                "impurity_kind": null,
                 "material_component_id": 3002,
                 "material_component_name": "W",
                 "material_id": 1001,
@@ -27,6 +30,7 @@
                 "target_pct": 1.1
             },
             {
+                "impurity_kind": null,
                 "material_component_id": 4002,
                 "material_component_name": "Mn",
                 "material_id": 1001,
@@ -35,6 +39,7 @@
                 "target_pct": 0.4
             },
             {
+                "impurity_kind": null,
                 "material_component_id": 5002,
                 "material_component_name": "V",
                 "material_id": 1001,
@@ -43,6 +48,7 @@
                 "target_pct": 0.2
             },
             {
+                "impurity_kind": null,
                 "material_component_id": 6002,
                 "material_component_name": "Ta",
                 "material_id": 1001,
@@ -51,6 +57,7 @@
                 "target_pct": 0.12
             },
             {
+                "impurity_kind": null,
                 "material_component_id": 7002,
                 "material_component_name": "N",
                 "material_id": 1001,
@@ -59,6 +66,7 @@
                 "target_pct": 0.03
             },
             {
+                "impurity_kind": null,
                 "material_component_id": 8002,
                 "material_component_name": "P",
                 "material_id": 1001,
@@ -67,6 +75,7 @@
                 "target_pct": 0.005
             },
             {
+                "impurity_kind": null,
                 "material_component_id": 9002,
                 "material_component_name": "S",
                 "material_id": 1001,
@@ -75,6 +84,7 @@
                 "target_pct": 0.005
             },
             {
+                "impurity_kind": null,
                 "material_component_id": 10002,
                 "material_component_name": "B",
                 "material_id": 1001,
@@ -83,6 +93,7 @@
                 "target_pct": 0.002
             },
             {
+                "impurity_kind": null,
                 "material_component_id": 11002,
                 "material_component_name": "O",
                 "material_id": 1001,
@@ -91,6 +102,7 @@
                 "target_pct": 0.01
             },
             {
+                "impurity_kind": "balance",
                 "material_component_id": 12002,
                 "material_component_name": "Fe",
                 "material_id": 1001,
@@ -99,6 +111,7 @@
                 "target_pct": 88.898
             },
             {
+                "impurity_kind": "impurity",
                 "material_component_id": 13002,
                 "material_component_name": "Nb",
                 "material_id": 1001,
@@ -107,6 +120,7 @@
                 "target_pct": 0.005
             },
             {
+                "impurity_kind": "impurity",
                 "material_component_id": 14002,
                 "material_component_name": "Mo",
                 "material_id": 1001,
@@ -115,6 +129,7 @@
                 "target_pct": 0.005
             },
             {
+                "impurity_kind": "impurity",
                 "material_component_id": 15002,
                 "material_component_name": "Ni",
                 "material_id": 1001,
@@ -123,6 +138,7 @@
                 "target_pct": 0.01
             },
             {
+                "impurity_kind": "impurity",
                 "material_component_id": 16002,
                 "material_component_name": "Cu",
                 "material_id": 1001,
@@ -131,6 +147,7 @@
                 "target_pct": 0.01
             },
             {
+                "impurity_kind": "impurity",
                 "material_component_id": 17002,
                 "material_component_name": "Al",
                 "material_id": 1001,
@@ -139,6 +156,7 @@
                 "target_pct": 0.01
             },
             {
+                "impurity_kind": "impurity",
                 "material_component_id": 18002,
                 "material_component_name": "Ti",
                 "material_id": 1001,
@@ -147,6 +165,7 @@
                 "target_pct": 0.02
             },
             {
+                "impurity_kind": "impurity",
                 "material_component_id": 19002,
                 "material_component_name": "Si",
                 "material_id": 1001,
@@ -155,6 +174,7 @@
                 "target_pct": 0.05
             },
             {
+                "impurity_kind": "impurity",
                 "material_component_id": 20002,
                 "material_component_name": "Co",
                 "material_id": 1001,
@@ -167,6 +187,9 @@
         "composition_density": null,
         "density": 19.0,
         "density_units": "g/cm\u00b3",
+        "impurity_runs": [
+            "min"
+        ],
         "is_atom_pct": false,
         "is_plasma_facing": true,
         "is_public": null,

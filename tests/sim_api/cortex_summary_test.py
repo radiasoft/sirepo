@@ -152,6 +152,28 @@ def test_all():
                 sirepo.template.cortex.pathway_options(),
                 material_db.load_summary(_MATERIAL_ID, False, uid).sim[_REPORT].pathway,
             )
+            # an impurity run stores only what the comparison reads of the
+            # material's layer (Armor, plasma facing)
+            i = "hcpbSlabMaxImpurityAnimation"
+            for s in ("waste_summary_Armor", "waste_summary_First_wall"):
+                r.join(f"{s}.png.json").write(r.join("dpa_OB_1_b6.png.json").read())
+                r.join(f"{s}.png").write_binary(b"png")
+            sirepo.template.cortex._save_summary_to_database(
+                r, i, ["dpa_OB_1_b6", "waste_summary_Armor", "waste_summary_First_wall"]
+            )
+            pkunit.pkeq(True, sirepo.sim_api.cortex.check_for_sim_summary(qcall, uid))
+            pkunit.pkeq(
+                ["waste_summary_Armor.csv"],
+                [
+                    x.basename
+                    for x in material_db.cortexdb_path(_MATERIAL_ID, i).listdir()
+                ],
+            )
+            s = material_db.load_summary(_MATERIAL_ID, False, uid)
+            pkunit.pkeq(None, s.sim[i].pathway)
+            pkunit.pkeq([], s.sim[i].results)
+            # its plots aren't sent, the comparison reads the csv
+            pkunit.pkeq([_REPORT], sorted({p.meta.model for p in s.plots}))
             # the file name can't point at another material than the json
             _write_zip(qcall, file_material_id=2001)
             with pkunit.pkexcept("does not match"):

@@ -7,6 +7,7 @@
 from pykern.pkcollections import PKDict
 from pykern.pkdebug import pkdp, pkdc, pkdlog
 from sirepo.template import template_common
+import base64
 import cortex_tea.component_def
 import cortex_tea.material_def
 import cortex_tea.plotting
@@ -26,6 +27,7 @@ import sirepo.mpi
 import sirepo.sim_data
 import sirepo.simulation_db
 import sirepo.template.openmc
+import sirepo.util
 import tempfile
 import time
 import zipfile
@@ -42,17 +44,137 @@ _COOLING_TIME = "cooling time (time after irradiation)"
 
 _NUCLIDE_LEGEND = "The legend gives each nuclide and its half-life."
 
+_SECONDS_PER_DAY = 24 * 3600
+
 # POSIT: slab.py.jinja _y_to_s_milestones
-_SECONDS_PER_YEAR = 365 * 24 * 3600
+_SECONDS_PER_YEAR = 365 * _SECONDS_PER_DAY
+
+_SECONDS_PER_MONTH = _SECONDS_PER_YEAR // 12
+
+#: waste summary csv columns for NRC 10 CFR 61.55 Table 1 and Table 2 Class A,
+#: B and C; POSIT: slab.py.jinja waste summary csv headers
+_NRC_TABLE1 = "NRC Table 1 (long-lived)"
+_NRC_TABLE2 = (
+    "NRC Table 2 Class A",
+    "NRC Table 2 Class B",
+    "NRC Table 2 Class C",
+)
+
+#: an NRC Table 1 rating below this is Class A, else Class C up to
+#: `_WASTE_LIMIT`; POSIT: slab.py.jinja _classify_from_ratios
+_NRC_TABLE1_CLASS_A = 0.1
+
+#: waste summary csv column of Fetter et al.'s limits, which extend the NRC
+#: Class C limits to more long-lived radionuclides; POSIT: as `_NRC_TABLE1`
+_FETTER = "Fetter et al. (1990)"
+
+#: a waste rating below this meets its limit; POSIT: slab.py.jinja
+#: _classify_from_ratios and layerFindings.js
+_WASTE_LIMIT = 1.0
+
+#: cooling times (seconds after shutdown) of the impurity comparison's class table
+_IMPURITY_COOLING_SECONDS = (
+    _SECONDS_PER_DAY,
+    _SECONDS_PER_YEAR,
+    10 * _SECONDS_PER_YEAR,
+    100 * _SECONDS_PER_YEAR,
+    1_000 * _SECONDS_PER_YEAR,
+)
+
+#: material layers: title, waste summary file name, the layer's column in the
+#: decay heat and shutdown dose csvs, and whether its waste ratings are also
+#: structure scaled (Armor is all structure, so they're the same); the keys
+#: are `material_layer`'s
+# POSIT: slab.py.jinja file names and csv headers
+_IMPURITY_LAYERS = PKDict(
+    Armor=PKDict(
+        decay_heat="Armor",
+        shutdown_dose="Armor",
+        struct_scaled=False,
+        title="Armor",
+        waste="Armor",
+    ),
+    First_Wall=PKDict(
+        decay_heat="First wall",
+        shutdown_dose="First Wall",
+        struct_scaled=True,
+        title="First Wall",
+        waste="First_wall",
+    ),
+)
+
+#: waste summary columns drawn by the impurity comparison, with their legend
+_IMPURITY_LIMITS = PKDict(
+    {
+        _NRC_TABLE1: "NRC Table 1",
+        _NRC_TABLE2[0]: "NRC Class A",
+        _NRC_TABLE2[1]: "NRC Class B",
+        _NRC_TABLE2[2]: "NRC Class C",
+        _FETTER: "Fetter",
+    }
+)
+
+#: times marked on the impurity comparison plots: seconds after shutdown, label
+# POSIT: slab.py.jinja DEPLETION_MILESTONE_SECONDS_TO_PLOT and its plots' refs
+_IMPURITY_MILESTONES = (
+    (1, "1 s"),
+    (60, "1 m"),
+    (3_600, "1 h"),
+    (_SECONDS_PER_DAY, "1 d"),
+    (7 * _SECONDS_PER_DAY, "1 w"),
+    (_SECONDS_PER_MONTH, "1 mo"),
+    (_SECONDS_PER_YEAR, "1 y"),
+    (10 * _SECONDS_PER_YEAR, "10 y"),
+    (100 * _SECONDS_PER_YEAR, "100 y"),
+    (1_000 * _SECONDS_PER_YEAR, "1000 y"),
+)
+
+#: impurity comparison ratios aren't drawn where both runs are below this
+#: fraction of the curve's peak
+_IMPURITY_PEAK_FRACTION = 1e-9
+
+#: impurity comparison plots, in the order shown, and the titles of the
+#: classes of the waste ones
+_IMPURITY_PLOTS = PKDict(
+    waste=PKDict(
+        classes_title="NRC class, waste disposal rating",
+        is_waste=True,
+        title="Waste disposal rating",
+        ylabel="Waste disposal rating",
+    ),
+    waste_struct_scaled=PKDict(
+        classes_title="NRC class, structure scaled waste disposal rating",
+        is_waste=True,
+        title="Waste disposal rating, structure scaled",
+        ylabel="Waste disposal rating",
+    ),
+    shutdown_dose=PKDict(
+        is_waste=False,
+        title="Shutdown dose rate",
+        ylabel="Shutdown dose rate [μSv/h]",
+    ),
+    decay_heat=PKDict(
+        is_waste=False,
+        title="Decay heat",
+        ylabel="Decay heat [W/cm³]",
+    ),
+)
+
+#: impurity comparison ratios of waste ratings aren't drawn where both runs
+#: are below this (1% of a limit), since they can't change the class
+_IMPURITY_WASTE_MIN = _WASTE_LIMIT / 100
+
+#: x axis of the impurity comparison plots and their csv files
+_IMPURITY_XLABEL = "Time after irradiation [years]"
 
 #: cooling times (seconds after shutdown) a pathway analysis may be of, some of
 #: slab.py.jinja DEPLETION_MILESTONE_SECONDS_TO_PLOT
 # POSIT: VPathwayAnalysis.vue COOLING_TIMES
 _PATHWAY_COOLING_SECONDS = frozenset(
     (
-        86_400,
-        7 * 86_400,
-        _SECONDS_PER_YEAR // 12,
+        _SECONDS_PER_DAY,
+        7 * _SECONDS_PER_DAY,
+        _SECONDS_PER_MONTH,
         _SECONDS_PER_YEAR,
         10 * _SECONDS_PER_YEAR,
         100 * _SECONDS_PER_YEAR,
@@ -188,93 +310,130 @@ _REPORT_GROUP = (
 # slab_src_patches/depletion_post.py.patch. _save_summary_to_database fails if
 # any listed file is missing, so a renamed plot or layer there breaks every run.
 _REPORT_TITLE = PKDict(
-    slabAnimation=PKDict(
-        dpa_OB_1_b6="Displacements per atom (DPA)",
-        h1_OB_1_b6="Hydrogen",
-        he_OB_1_b6="Helium",
-        flux_total_OB_1_b6="Flux",
-        heating_OB_1_b6="Heating",
-        p_flux_spectrum_OB_1_b6="Photon Flux",
-        n_flux_spectrum_OB_1_b6="Neutron Flux",
-        sdr_layer_00_Armor_OB_1_b6="Shutdown dose rate - Armor",
-        sdr_layer_01_First_Wall_OB_1_b6="Shutdown dose rate - First Wall",
-        sdr_layer_12_VV_OB_1_b6="Shutdown dose rate - Vacuum Vessel",
-        activity_all_cells="Total Activity over cooling time",
-        activity_cell_Armor="Activity - Armor",
-        activity_cell_First_wall="Activity - First Wall",
-        activity_cell_Breeder_layer_1="Activity - Breeder layer 1",
-        activity_cell_Breeder_layer_2="Activity - Breeder layer 2",
-        activity_cell_Breeder_layer_3="Activity - Breeder layer 3",
-        activity_cell_Breeder_layer_4="Activity - Breeder layer 4",
-        activity_cell_Breeder_layer_10="Activity - Breeder layer 10",
-        activity_cell_Breeder_layer_5="Activity - Breeder layer 5",
-        activity_cell_Breeder_layer_6="Activity - Breeder layer 6",
-        activity_cell_Breeder_layer_7="Activity - Breeder layer 7",
-        activity_cell_Breeder_layer_8="Activity - Breeder layer 8",
-        activity_cell_Breeder_layer_9="Activity - Breeder layer 9",
-        activity_cell_VV="Activity - Vacuum Vessel",
-        decayheat_all_cells="Total decay heat",
-        decayheat_Armor="Decay heat - Armor",
-        decayheat_First_wall="Decay heat - First Wall",
-        decayheat_Breeder_layer_1="Decay heat - Breeder layer 1",
-        decayheat_Breeder_layer_2="Decay heat - Breeder layer 2",
-        decayheat_Breeder_layer_3="Decay heat - Breeder layer 3",
-        decayheat_Breeder_layer_4="Decay heat - Breeder layer 4",
-        decayheat_Breeder_layer_5="Decay heat - Breeder layer 5",
-        decayheat_Breeder_layer_6="Decay heat - Breeder layer 6",
-        decayheat_Breeder_layer_7="Decay heat - Breeder layer 7",
-        decayheat_Breeder_layer_8="Decay heat - Breeder layer 8",
-        decayheat_Breeder_layer_9="Decay heat - Breeder layer 9",
-        decayheat_Breeder_layer_10="Decay heat - Breeder layer 10",
-        decayheat_VV="Decay heat - Vacuum Vessel",
-        radial_activity_profiles="Radial profile of Total activity per cooling time",
-        radial_decayheat_profiles="Radial profile of decay heat per cooling time",
-        waste_summary_Armor="Waste disposal rating - Armor",
-        waste_summary_First_wall="Waste disposal rating - First Wall",
-        waste_summary_Breeder_layer_1="Waste disposal rating - Breeder layer 1",
-        waste_summary_Breeder_layer_2="Waste disposal rating - Breeder layer 2",
-        waste_summary_Breeder_layer_3="Waste disposal rating - Breeder layer 3",
-        waste_summary_Breeder_layer_4="Waste disposal rating - Breeder layer 4",
-        waste_summary_Breeder_layer_5="Waste disposal rating - Breeder layer 5",
-        waste_summary_Breeder_layer_6="Waste disposal rating - Breeder layer 6",
-        waste_summary_Breeder_layer_7="Waste disposal rating - Breeder layer 7",
-        waste_summary_Breeder_layer_8="Waste disposal rating - Breeder layer 8",
-        waste_summary_Breeder_layer_9="Waste disposal rating - Breeder layer 9",
-        waste_summary_Breeder_layer_10="Waste disposal rating - Breeder layer 10",
-        waste_summary_VV="Waste disposal rating - Vacuum Vessel",
-        waste_summary_Armor_struct_scaled="Waste disposal rating, structure scaled - Armor",
-        waste_summary_First_wall_struct_scaled="Waste disposal rating, structure scaled - First Wall",
-        waste_summary_Breeder_layer_1_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 1",
-        waste_summary_Breeder_layer_2_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 2",
-        waste_summary_Breeder_layer_3_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 3",
-        waste_summary_Breeder_layer_4_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 4",
-        waste_summary_Breeder_layer_5_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 5",
-        waste_summary_Breeder_layer_6_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 6",
-        waste_summary_Breeder_layer_7_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 7",
-        waste_summary_Breeder_layer_8_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 8",
-        waste_summary_Breeder_layer_9_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 9",
-        waste_summary_Breeder_layer_10_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 10",
-        waste_summary_VV_struct_scaled="Waste disposal rating, structure scaled - Vacuum Vessel",
-        sdr_profile_OB_1_b6="D1S spatial profile",
-        sdr_time_layers_OB_1_b6="D1S shutdown dose rate per OB layer",
-    ),
+    dpa_OB_1_b6="Displacements per atom (DPA)",
+    h1_OB_1_b6="Hydrogen",
+    he_OB_1_b6="Helium",
+    flux_total_OB_1_b6="Flux",
+    heating_OB_1_b6="Heating",
+    p_flux_spectrum_OB_1_b6="Photon Flux",
+    n_flux_spectrum_OB_1_b6="Neutron Flux",
+    sdr_layer_00_Armor_OB_1_b6="Shutdown dose rate - Armor",
+    sdr_layer_01_First_Wall_OB_1_b6="Shutdown dose rate - First Wall",
+    sdr_layer_12_VV_OB_1_b6="Shutdown dose rate - Vacuum Vessel",
+    activity_all_cells="Total Activity over cooling time",
+    activity_cell_Armor="Activity - Armor",
+    activity_cell_First_wall="Activity - First Wall",
+    activity_cell_Breeder_layer_1="Activity - Breeder layer 1",
+    activity_cell_Breeder_layer_2="Activity - Breeder layer 2",
+    activity_cell_Breeder_layer_3="Activity - Breeder layer 3",
+    activity_cell_Breeder_layer_4="Activity - Breeder layer 4",
+    activity_cell_Breeder_layer_10="Activity - Breeder layer 10",
+    activity_cell_Breeder_layer_5="Activity - Breeder layer 5",
+    activity_cell_Breeder_layer_6="Activity - Breeder layer 6",
+    activity_cell_Breeder_layer_7="Activity - Breeder layer 7",
+    activity_cell_Breeder_layer_8="Activity - Breeder layer 8",
+    activity_cell_Breeder_layer_9="Activity - Breeder layer 9",
+    activity_cell_VV="Activity - Vacuum Vessel",
+    decayheat_all_cells="Total decay heat",
+    decayheat_Armor="Decay heat - Armor",
+    decayheat_First_wall="Decay heat - First Wall",
+    decayheat_Breeder_layer_1="Decay heat - Breeder layer 1",
+    decayheat_Breeder_layer_2="Decay heat - Breeder layer 2",
+    decayheat_Breeder_layer_3="Decay heat - Breeder layer 3",
+    decayheat_Breeder_layer_4="Decay heat - Breeder layer 4",
+    decayheat_Breeder_layer_5="Decay heat - Breeder layer 5",
+    decayheat_Breeder_layer_6="Decay heat - Breeder layer 6",
+    decayheat_Breeder_layer_7="Decay heat - Breeder layer 7",
+    decayheat_Breeder_layer_8="Decay heat - Breeder layer 8",
+    decayheat_Breeder_layer_9="Decay heat - Breeder layer 9",
+    decayheat_Breeder_layer_10="Decay heat - Breeder layer 10",
+    decayheat_VV="Decay heat - Vacuum Vessel",
+    radial_activity_profiles="Radial profile of Total activity per cooling time",
+    radial_decayheat_profiles="Radial profile of decay heat per cooling time",
+    waste_summary_Armor="Waste disposal rating - Armor",
+    waste_summary_First_wall="Waste disposal rating - First Wall",
+    waste_summary_Breeder_layer_1="Waste disposal rating - Breeder layer 1",
+    waste_summary_Breeder_layer_2="Waste disposal rating - Breeder layer 2",
+    waste_summary_Breeder_layer_3="Waste disposal rating - Breeder layer 3",
+    waste_summary_Breeder_layer_4="Waste disposal rating - Breeder layer 4",
+    waste_summary_Breeder_layer_5="Waste disposal rating - Breeder layer 5",
+    waste_summary_Breeder_layer_6="Waste disposal rating - Breeder layer 6",
+    waste_summary_Breeder_layer_7="Waste disposal rating - Breeder layer 7",
+    waste_summary_Breeder_layer_8="Waste disposal rating - Breeder layer 8",
+    waste_summary_Breeder_layer_9="Waste disposal rating - Breeder layer 9",
+    waste_summary_Breeder_layer_10="Waste disposal rating - Breeder layer 10",
+    waste_summary_VV="Waste disposal rating - Vacuum Vessel",
+    waste_summary_Armor_struct_scaled="Waste disposal rating, structure scaled - Armor",
+    waste_summary_First_wall_struct_scaled="Waste disposal rating, structure scaled - First Wall",
+    waste_summary_Breeder_layer_1_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 1",
+    waste_summary_Breeder_layer_2_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 2",
+    waste_summary_Breeder_layer_3_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 3",
+    waste_summary_Breeder_layer_4_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 4",
+    waste_summary_Breeder_layer_5_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 5",
+    waste_summary_Breeder_layer_6_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 6",
+    waste_summary_Breeder_layer_7_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 7",
+    waste_summary_Breeder_layer_8_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 8",
+    waste_summary_Breeder_layer_9_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 9",
+    waste_summary_Breeder_layer_10_struct_scaled="Waste disposal rating, structure scaled - Breeder layer 10",
+    waste_summary_VV_struct_scaled="Waste disposal rating, structure scaled - Vacuum Vessel",
+    sdr_profile_OB_1_b6="D1S spatial profile",
+    sdr_time_layers_OB_1_b6="D1S shutdown dose rate per OB layer",
 )
 
-SIM_VERSION = PKDict(
+#: version of each report run with the material's default composition; its
+#: impurity reports have the same version, see `SIM_VERSION`
+_NEUTRONICS_VERSION = PKDict(
     hcllSlabAnimation="1.03",
     hcpbSlabAnimation="1.03",
     wcllSlabAnimation="1.03",
 )
 
-_SIM_OUTPUT = PKDict(
-    slabAnimation=list(_REPORT_TITLE.slabAnimation.keys()),
+#: reports run with the material's default composition, listed with the
+#: materials and run by batch. The rest of `SIM_VERSION` are impurity reports.
+# POSIT: reports.js REPORTS
+NEUTRONICS_REPORTS = tuple(_NEUTRONICS_VERSION.keys())
+
+#: impurity reports of each neutronics report: max and min, see `impurity_report`
+# POSIT: reports.js impurityReport
+_IMPURITY_REPORTS = PKDict(
+    (
+        r,
+        PKDict(
+            (i, r.replace("SlabAnimation", f"Slab{i.capitalize()}ImpurityAnimation"))
+            for i in ("max", "min")
+        ),
+    )
+    for r in NEUTRONICS_REPORTS
 )
 
-# Seconds of a hcpb run. WCLL has the same output, which is why the report
-# type is shared, and is only approximated.
-_SIM_TIME = PKDict(
-    slabAnimation=451,
+#: changes when the impurity comparison's output does (plots, csv or classes),
+#: so sim_api.cortex recomputes the saved comparisons
+IMPURITY_COMPARISON_VERSION = 2
+
+#: every report, see `report_parts`
+SIM_VERSION = PKDict(
+    sorted(
+        [
+            *_NEUTRONICS_VERSION.items(),
+            *(
+                (x, _NEUTRONICS_VERSION[r])
+                for r, v in _IMPURITY_REPORTS.items()
+                for x in v.values()
+            ),
+        ]
+    )
 )
+
+#: blanket and impurity of a report, see `report_parts`
+_REPORT_RE = re.compile(
+    "^({})Slab(?:(Max|Min)Impurity)?Animation$".format(
+        "|".join(r.removesuffix("SlabAnimation") for r in NEUTRONICS_REPORTS)
+    )
+)
+
+# Seconds of a hcpb run. The other blankets have the same output, and are
+# only approximated.
+_SIM_SECS = 451
 
 # Each marker is found in order in the log and the seconds are when it
 # was output. The log has three openmc runs: neutronics, D1S, and depletion.
@@ -283,40 +442,38 @@ _SIM_TIME = PKDict(
 # extras don't match a marker, so the progress waits for the next marker.
 # The times are from a run which took 451 seconds, see
 # tests/template/cortex_plot_test.py::test_log_progress.
-_LOG_TIME = PKDict(
-    slabAnimation=[
-        [v[0], v[1] / _SIM_TIME.slabAnimation]
-        for v in (
-            # neutronics
-            ["Reading model XML file", 45],
-            ["Simulating batch 1", 54],
-            ["Simulating batch 2", 68],
-            ["Simulating batch 3", 81],
-            ["Simulating batch 4", 95],
-            ["Simulating batch 5", 109],
-            ["Creating state point", 122],
-            # D1S
-            ["Performing D1S run", 126],
-            ["Reading model XML file", 132],
-            ["Simulating batch 1", 140],
-            ["Simulating batch 2", 155],
-            ["Simulating batch 3", 170],
-            ["Simulating batch 4", 185],
-            ["Simulating batch 5", 200],
-            ["Creating state point", 216],
-            # depletion
-            ["Reading model XML file", 230],
-            ["Simulating batch 1", 238],
-            ["Simulating batch 2", 264],
-            ["Simulating batch 3", 289],
-            ["Simulating batch 4", 315],
-            ["Simulating batch 5", 340],
-            ["Creating state point", 365],
-            ["[openmc.deplete]", 366],
-            ["[waste summary]", 403],
-        )
-    ],
-)
+_LOG_TIME = [
+    [v[0], v[1] / _SIM_SECS]
+    for v in (
+        # neutronics
+        ["Reading model XML file", 45],
+        ["Simulating batch 1", 54],
+        ["Simulating batch 2", 68],
+        ["Simulating batch 3", 81],
+        ["Simulating batch 4", 95],
+        ["Simulating batch 5", 109],
+        ["Creating state point", 122],
+        # D1S
+        ["Performing D1S run", 126],
+        ["Reading model XML file", 132],
+        ["Simulating batch 1", 140],
+        ["Simulating batch 2", 155],
+        ["Simulating batch 3", 170],
+        ["Simulating batch 4", 185],
+        ["Simulating batch 5", 200],
+        ["Creating state point", 216],
+        # depletion
+        ["Reading model XML file", 230],
+        ["Simulating batch 1", 238],
+        ["Simulating batch 2", 264],
+        ["Simulating batch 3", 289],
+        ["Simulating batch 4", 315],
+        ["Simulating batch 5", 340],
+        ["Creating state point", 365],
+        ["[openmc.deplete]", 366],
+        ["[waste summary]", 403],
+    )
+]
 
 # ------------------------------------------------------------------
 # tea manufacturing cost model (stateless_compute_calculate_cost)
@@ -364,21 +521,23 @@ _COST_UNIT_COEFF_MAP = PKDict((n, 1.0) for n in _COST_PROCESS_LEVELS)
 # existing "Plasma Facing Surface" geometry - and the first wall layer is
 # 3.0cm=30mm. Volume scales with thickness at the same implied panel area
 # as "Plasma Facing Surface" (3,000,000mm^3 / 2mm = 1.5 m^2).
-_COST_GEOMETRY_ARMOR = PKDict(
-    name="Plasma Facing Surface",
-    volume_mm3=3_000_000,
-    section_thickness_mm=2,
-    shape_class="C1",
-    tolerance_mm=0.1,
-    surface_finish_um_ra=1,
-)
-_COST_GEOMETRY_FIRST_WALL = PKDict(
-    name="First Wall",
-    volume_mm3=45_000_000,
-    section_thickness_mm=30,
-    shape_class="C1",
-    tolerance_mm=0.1,
-    surface_finish_um_ra=1,
+_COST_GEOMETRY = PKDict(
+    Armor=PKDict(
+        name="Plasma Facing Surface",
+        volume_mm3=3_000_000,
+        section_thickness_mm=2,
+        shape_class="C1",
+        tolerance_mm=0.1,
+        surface_finish_um_ra=1,
+    ),
+    First_Wall=PKDict(
+        name="First Wall",
+        volume_mm3=45_000_000,
+        section_thickness_mm=30,
+        shape_class="C1",
+        tolerance_mm=0.1,
+        surface_finish_um_ra=1,
+    ),
 )
 
 COST_PROCESS_NAMES = tuple(_COST_PROCESS_LEVELS.keys())
@@ -389,7 +548,7 @@ def background_percent_complete(report, run_dir, is_running):
     def _percent_complete():
         r = 0
         i = 0
-        log_time = _LOG_TIME[_report_type(report)]
+        log_time = _LOG_TIME
         n = run_dir.join(CORTEX_RUN_LOG)
         if n.exists():
             with pykern.pkio.open_text(n) as f:
@@ -401,7 +560,8 @@ def background_percent_complete(report, run_dir, is_running):
                             break
         return r * 100
 
-    o = _SIM_OUTPUT[_report_type(report)]
+    report_parts(report)
+    o = list(_REPORT_TITLE.keys())
     if not is_running and run_dir.join(_json_filename(o[0])).exists():
         _save_summary_to_database(run_dir, report, o)
         return PKDict(
@@ -434,6 +594,101 @@ def csv_from_plot(plot):
     for i in range(len(plot.points[0])):
         w.writerow([plot.points[j][i] for j in range(len(plot.points))])
     return v.getvalue()
+
+
+def impurity_comparison_files(layer):
+    """csv files of the impurity runs which the comparison uses
+
+    Args:
+        layer (str): key of `_IMPURITY_LAYERS`
+    Returns:
+        PKDict: basename (in material_db.cortexdb_path) by key of
+            `_IMPURITY_PLOTS`
+    """
+    x = _IMPURITY_LAYERS[layer]
+    rv = PKDict(
+        decay_heat="decayheat_all_cells.csv",
+        shutdown_dose="sdr_time_layers_OB_1_b6.csv",
+        waste=f"waste_summary_{x.waste}.csv",
+    )
+    if x.struct_scaled:
+        rv.waste_struct_scaled = f"waste_summary_{x.waste}_struct_scaled.csv"
+    return rv
+
+
+def impurity_kinds(components):
+    """What kind of component each is in the impurity reports
+
+    An impurity is a component with a min of 0 and a max greater than 0. The
+    balance is the largest component which isn't an impurity; it takes up the
+    change when the impurities are at their max or 0. Used by the impurity
+    runs and sim_api.cortex.material_db for the Impurities tab.
+
+    Args:
+        components (list): (percent, min, max) of each component; min and max
+            are None if it has no range
+    Returns:
+        list: of each component: "impurity", "balance" or None
+    """
+    rv = ["impurity" if n == 0 and (x or 0) > 0 else None for _, n, x in components]
+    b = [i for i, r in enumerate(rv) if r is None]
+    if b:
+        rv[max(b, key=lambda i: components[i][0])] = "balance"
+    return rv
+
+
+def impurity_report(report, impurity):
+    """The impurity report of a neutronics report
+
+    Args:
+        report (str): one of `NEUTRONICS_REPORTS`, e.g. hcpbSlabAnimation
+        impurity (str): max or min
+    Returns:
+        str: e.g. hcpbSlabMaxImpurityAnimation
+    """
+    if report not in _IMPURITY_REPORTS:
+        raise AssertionError(f"invalid report={report}")
+    if impurity not in _IMPURITY_REPORTS[report]:
+        raise AssertionError(f"invalid impurity={impurity}")
+    return _IMPURITY_REPORTS[report][impurity]
+
+
+def impurity_runs(components):
+    """Impurity runs a material needs for the comparison
+
+    The max run is needed only if an impurity's percent isn't its max. When
+    every one is (the import's default target for a min of 0), the material's
+    own run has the impurities at their max, and the comparison uses it.
+
+    Args:
+        components (list): (percent, min, max) of each component, as
+            `impurity_kinds`
+    Returns:
+        list: max and min, only min, or empty if there are no impurities
+    """
+    x = [
+        c[0] == c[2]
+        for c, r in zip(components, impurity_kinds(components))
+        if r == "impurity"
+    ]
+    if not x:
+        return []
+    return ["min"] if all(x) else ["max", "min"]
+
+
+def material_layer(is_plasma_facing):
+    """The material's layer in the slab
+
+    Args:
+        is_plasma_facing (bool): the material's type
+    Returns:
+        str: Armor or First_Wall, a key of `_IMPURITY_LAYERS` and the
+            material's name in the run's material map
+    """
+    # POSIT: slab.py.jinja puts the material in the armor if it is plasma
+    # facing, else in the structure, which is the First_Wall layer of
+    # cell_material_map.csv; as VNeutronics.vue layerMaterial
+    return "Armor" if is_plasma_facing else "First_Wall"
 
 
 def stateful_compute_pathway_analysis(data, **kwargs):
@@ -549,6 +804,102 @@ def stateless_compute_calculate_cost(data, **kwargs):
     )
 
 
+def stateless_compute_impurity_comparison(data, **kwargs):
+    """Compare the material's layer with impurities at their max and at 0
+
+    sim_api.cortex reads the csv files (`impurity_comparison_files`) stored by
+    the max and min impurity runs and passes them here, so the plots are drawn
+    off the api server.
+
+    Args:
+        data (PKDict): data.args has layer (key of `_IMPURITY_LAYERS`), max
+            and min (PKDict csv text by key of `impurity_comparison_files`)
+    Returns:
+        PKDict: layer (title), classes (PKDict by waste key: title and rows,
+            see `_impurity_classes`; the structure scaled ones only if they
+            differ from the unscaled ones), sameScaledClasses (they didn't)
+            and plots (list of PKDict name, title, xlabel, ylabel, csv (the
+            values of each run, see `csv_from_plot`) and png (base64))
+    """
+
+    def _csv(years, series):
+        # the values of both runs, as drawn by _impurity_png
+        rv = PKDict(legend=[""], points=[years.tolist()], xlabel=_IMPURITY_XLABEL)
+        for x in series:
+            for i in ("max", "min"):
+                rv.legend.append(_impurity_label(x, i))
+                rv.points.append(x[i].tolist())
+        return csv_from_plot(rv)
+
+    def _plot(name, max_table, min_table):
+        x = _IMPURITY_PLOTS[name]
+        # a waste plot has each limit, the others the layer's column
+        c = _IMPURITY_LIMITS if x.is_waste else PKDict({layer[name]: None})
+        s = [
+            PKDict(label=v, max=max_table.columns[n], min=min_table.columns[n])
+            for n, v in c.items()
+        ]
+        return PKDict(
+            csv=_csv(max_table.years, s),
+            name=name,
+            png=base64.b64encode(
+                _impurity_png(
+                    max_table.years,
+                    s,
+                    f"{x.title} - {layer.title}",
+                    x.ylabel,
+                    is_waste=x.is_waste,
+                ),
+            ).decode(),
+            title=x.title,
+            xlabel=_IMPURITY_XLABEL,
+            ylabel=x.ylabel,
+        )
+
+    def _table(text):
+        # years and columns (by legend) of a run's plot csv as numpy arrays
+        p = plot_from_csv(text)
+        return PKDict(
+            columns=PKDict(
+                (k, numpy.array(v)) for k, v in zip(p.legend[1:], p.points[1:])
+            ),
+            years=numpy.array(p.points[0]),
+        )
+
+    def _tables(args):
+        # the csv files of both runs, checked they're comparable
+        rv = PKDict(
+            (i, PKDict((k, _table(v)) for k, v in args[i].items()))
+            for i in ("max", "min")
+        )
+        if sorted(rv.max) != sorted(rv.min):
+            raise AssertionError("max and min runs have different files")
+        for k in rv.max:
+            if not numpy.array_equal(rv.max[k].years, rv.min[k].years):
+                raise AssertionError(f"{k} max and min runs have different times")
+        return rv
+
+    layer = _IMPURITY_LAYERS[data.args.layer]
+    t = _tables(data.args)
+    rv = PKDict(classes=PKDict(), layer=layer.title, plots=[], sameScaledClasses=False)
+    for k, x in _IMPURITY_PLOTS.items():
+        if k not in t.max:
+            continue
+        if x.is_waste:
+            rv.classes[k] = PKDict(
+                rows=_impurity_classes(t.max[k], t.min[k]),
+                title=x.classes_title,
+            )
+        rv.plots.append(_plot(k, t.max[k], t.min[k]))
+    if "waste_struct_scaled" in rv.classes and (
+        rv.classes.waste_struct_scaled.rows == rv.classes.waste.rows
+    ):
+        # same table twice; the plot is still shown, its values differ
+        rv.classes.pkdel("waste_struct_scaled")
+        rv.sameScaledClasses = True
+    return rv
+
+
 def pathway_options():
     """Cooling times and metrics a pathway analysis may be of, for the client
 
@@ -618,6 +969,23 @@ def report_is_listed(stat):
     return _report_group(stat).section is not None
 
 
+def report_parts(report):
+    """The blanket and the impurity case of a report
+
+    Args:
+        report (str): one of `SIM_VERSION`, e.g. hcpbSlabMaxImpurityAnimation
+    Returns:
+        PKDict: blanket (e.g. HCPB, the slab type) and impurity (None for the
+            material's default composition, else max or min)
+    """
+    if not (m := _REPORT_RE.search(report)):
+        raise AssertionError(f"invalid report={report}")
+    return PKDict(
+        blanket=m.group(1).upper(),
+        impurity=m.group(2).lower() if m.group(2) else None,
+    )
+
+
 def write_parameters(data, run_dir, is_parallel):
     pykern.pkio.write_text(
         "cortex_plot.py",
@@ -627,7 +995,7 @@ def write_parameters(data, run_dir, is_parallel):
         "cortex_materials.py",
         template_common.render_jinja(SIM_TYPE, PKDict(), "cortex_materials.py"),
     )
-    t = _slab_model(data.report)
+    t = report_parts(data.report).blanket
     # POSIT: slab_src_patches/inputs.py.patch also reads {t}_tbr_scaling.json
     # from dagmcPath. It isn't in the data repo yet, so it isn't fetched here
     # and the sim falls back to the local (unscaled) TBR. Add it to this list
@@ -665,7 +1033,7 @@ def write_parameters(data, run_dir, is_parallel):
 def _generate_material_definition(data):
     m = data.models.material
     components = ""
-    for c in m.components:
+    for c in _impurity_components(m.components, report_parts(data.report).impurity):
         components += f"""
             PKDict(
                 {c.component_type}="{c.component}",
@@ -726,8 +1094,263 @@ t = material_from_definition(
 )"""
 
 
+def _impurity_classes(max_table, min_table):
+    """NRC class of each run at `_IMPURITY_COOLING_SECONDS`
+
+    Args:
+        max_table (PKDict): waste summary of the max run: years and columns
+            (numpy arrays), see stateless_compute_impurity_comparison
+        min_table (PKDict): of the min run
+    Returns:
+        list: PKDict coolingSeconds (of the table, the runs' nearest time is
+            used), max and min (PKDict nrcClass and fetterExceeds: the Fetter
+            rating is over `_WASTE_LIMIT`, which the run's plots show next to
+            the class)
+    """
+    rv = []
+    for s in _IMPURITY_COOLING_SECONDS:
+        i = int(numpy.argmin(numpy.abs(max_table.years - s / _SECONDS_PER_YEAR)))
+        rv.append(
+            PKDict(
+                coolingSeconds=s,
+                **{
+                    k: PKDict(
+                        fetterExceeds=bool(t.columns[_FETTER][i] > _WASTE_LIMIT),
+                        nrcClass=_nrc_class(t.columns, i),
+                    )
+                    for k, t in (("max", max_table), ("min", min_table))
+                },
+            ),
+        )
+    return rv
+
+
+def _impurity_components(components, impurity):
+    """The material's components for an impurity report
+
+    The impurities (see `impurity_kinds`) are set to their max
+    (impurity="max") or 0 ("min"), and the change goes to the balance. Every
+    other component keeps its percent.
+
+    Args:
+        components (list): sim materialComponent: percent, min_percent,
+            max_percent (None if the component has no range)
+        impurity (str): None (unchanged), max or min, see `report_parts`
+    Returns:
+        list: copies of the components
+    """
+
+    rv = [PKDict(c) for c in components]
+    if impurity is None:
+        return rv
+    r = impurity_kinds(
+        [(c.percent, c.get("min_percent"), c.get("max_percent")) for c in rv]
+    )
+    if "balance" not in r:
+        raise sirepo.util.UserAlert(
+            "The material has only impurities, so the impurities can't be changed",
+            "no balance component",
+        )
+    b = rv[r.index("balance")]
+    for c, x in zip(rv, r):
+        if x == "impurity":
+            x = c.max_percent if impurity == "max" else 0.0
+            b.percent -= x - c.percent
+            c.percent = x
+    if b.percent < 0:
+        raise sirepo.util.UserAlert(
+            f"{b.component} would be negative with the impurities at their maximum",
+            "balance={} percent={}",
+            b.component,
+            b.percent,
+        )
+    return rv
+
+
+def _impurity_label(series, impurity):
+    """Legend of a run's curve of a series
+
+    Args:
+        series (PKDict): see `_impurity_png`
+        impurity (str): max or min
+    Returns:
+        str: e.g. Fetter, max impurities
+    """
+    rv = "max impurities" if impurity == "max" else "no impurities"
+    return f"{series.label}, {rv}" if series.label else rv
+
+
+def _impurity_png(years, series, title, ylabel, is_waste=False):
+    """Values of both runs on top and their ratio below
+
+    The ratio (max / no impurities) is on a log axis, so it shows both small
+    and very large effects (linear if it spans less than a decade, where log
+    and linear look alike). It isn't drawn where both runs are negligible:
+    ratings below `_IMPURITY_WASTE_MIN` (they can't change the class), or
+    other values below `_IMPURITY_PEAK_FRACTION` of the curve's peak.
+
+    Args:
+        years (numpy.array): time after irradiation
+        series (list): PKDict label (None if only one), max and min (numpy
+            arrays of each run)
+        title (str): of the plot
+        ylabel (str): of the top panel
+        is_waste (bool): waste ratings: the rating = 1 limit and 0.1
+            reference lines, and the `_IMPURITY_WASTE_MIN` cutoff
+    Returns:
+        bytes: png
+    """
+    import matplotlib.backends.backend_agg
+    import matplotlib.figure
+    import matplotlib.ticker
+
+    def _curves(values, ratios):
+        for i, x in enumerate(series):
+            c = f"C{i}"
+            m = _positive(x.max)
+            n = _positive(x.min)
+            values.plot(years, m, color=c, label=_impurity_label(x, "max"))
+            values.plot(
+                years, n, color=c, linestyle="--", label=_impurity_label(x, "min")
+            )
+            ratios.plot(years, _ratio(m, n), color=c, label=x.label)
+
+    def _milestones(values, ratios):
+        # as the run's plots: dashed lines on both panels, labeled on the top one
+        for t, label in _IMPURITY_MILESTONES:
+            for x in values, ratios:
+                x.axvline(
+                    t / _SECONDS_PER_YEAR,
+                    color="gray",
+                    linestyle="--",
+                    linewidth=1,
+                    alpha=0.6,
+                )
+            values.text(
+                t / _SECONDS_PER_YEAR,
+                0.98,
+                label,
+                transform=values.get_xaxis_transform(),
+                rotation=90,
+                va="top",
+                ha="right",
+                fontsize=8,
+                alpha=0.8,
+            )
+
+    def _positive(values):
+        # not drawn on a log scale
+        return numpy.where(values > 0, values, numpy.nan)
+
+    def _ratio(m, n):
+        x = numpy.fmax(m, n)
+        t = (
+            _IMPURITY_WASTE_MIN
+            if is_waste
+            else _IMPURITY_PEAK_FRACTION * numpy.nanmax(x)
+        )
+        return numpy.where(x > t, m / n, numpy.nan)
+
+    def _ratios_axis(ratios):
+        ratios.axhline(1, color="black", linewidth=0.8)
+        ratios.set_xscale("log")
+        ratios.set_yscale("log")
+        y = ratios.get_ylim()
+        if y[1] / y[0] < 10:
+            _ratios_linear(ratios)
+        else:
+            ratios.yaxis.set_major_formatter(
+                matplotlib.ticker.FuncFormatter(lambda y, _: f"×{y:g}"),
+            )
+            # unlabeled: they'd overlap
+            ratios.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+        ratios.set_xlabel(_IMPURITY_XLABEL)
+        ratios.set_ylabel("Max / no impurities")
+        ratios.grid(True, which="both", alpha=0.3)
+
+    def _ratios_linear(ratios):
+        # within a decade a log axis is nearly linear, and its ticks are
+        # minor ones with too few digits to tell apart (e.g. ×1 ×1 ×1)
+        ratios.set_yscale("linear")
+        # the panel is short, the default would give two ticks. Steps of
+        # 1, 2 or 5 times a power of ten need exactly that power's digits.
+        ratios.yaxis.set_major_locator(
+            matplotlib.ticker.MaxNLocator(nbins=5, steps=[1, 2, 5, 10]),
+        )
+        t = ratios.yaxis.get_major_locator().tick_values(*ratios.get_ylim())
+        n = max(0, -math.floor(math.log10(t[1] - t[0]) + 1e-9))
+        ratios.yaxis.set_major_formatter(
+            matplotlib.ticker.FuncFormatter(lambda y, _: f"×{y:.{n}f}"),
+        )
+
+    def _values_axis(values):
+        if is_waste:
+            # as slab.py.jinja _plot_waste_summary_one: the limit and a reference
+            values.axhline(_WASTE_LIMIT, color="black", linestyle="--", linewidth=1)
+            values.axhline(
+                _NRC_TABLE1_CLASS_A, color="black", linestyle=":", linewidth=1
+            )
+        values.set_yscale("log")
+        values.set_ylabel(ylabel)
+        values.set_title(title)
+        values.grid(True, alpha=0.3)
+        values.legend(fontsize="x-small", ncol=2 if len(series) > 1 else 1)
+
+    # the size of most of the run's plots (about 2180 x 1170 pixels)
+    f = matplotlib.figure.Figure(figsize=(11, 6), dpi=200)
+    matplotlib.backends.backend_agg.FigureCanvasAgg(f)
+    v, r = f.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": [2, 1]})
+    _curves(v, r)
+    _milestones(v, r)
+    _values_axis(v)
+    _ratios_axis(r)
+    f.tight_layout()
+    b = io.BytesIO()
+    f.savefig(b, format="png")
+    return b.getvalue()
+
+
 def _json_filename(stat):
     return f"{_png_filename(stat)}.json"
+
+
+def _nrc_class(columns, index):
+    """NRC 10 CFR 61.55 class from the ratings at a time
+
+    POSIT: a port of slab.py.jinja _classify_from_ratios, as is
+    layerFindings.js nrcClass, so a change to one is a change to both
+
+    Args:
+        columns (PKDict): waste summary columns (numpy arrays) by name
+        index (int): row
+    Returns:
+        str: Class A, Class B, Class C or GTCC
+    """
+
+    def _table2(a, b, c):
+        if a < _WASTE_LIMIT:
+            return "Class A"
+        if b < _WASTE_LIMIT:
+            return "Class B"
+        if c < _WASTE_LIMIT:
+            return "Class C"
+        return "GTCC"
+
+    t1 = float(columns[_NRC_TABLE1][index])
+    t2 = [float(columns[k][index]) for k in _NRC_TABLE2]
+    if t1 > 0.0 and any(x > 0.0 for x in t2):
+        if t1 < _NRC_TABLE1_CLASS_A:
+            return _table2(*t2)
+        if t1 < _WASTE_LIMIT:
+            return "Class C" if t2[2] < _WASTE_LIMIT else "GTCC"
+        return "GTCC"
+    if t1 > 0.0:
+        if t1 < _NRC_TABLE1_CLASS_A:
+            return "Class A"
+        return "Class C" if t1 < _WASTE_LIMIT else "GTCC"
+    if any(x > 0.0 for x in t2):
+        return _table2(*t2)
+    return "Class A"
 
 
 def _pathway_analysis(args, step):
@@ -739,36 +1362,55 @@ def _pathway_analysis(args, step):
     Returns:
         PKDict: see `stateful_compute_pathway_analysis`
     """
+
+    def _material():
+        return step.pathways.get_material(step.material_id, timestep_index=step.step)
+
+    def _metric(metric):
+        # the metric of each radionuclide, without the ones that have none
+        return PKDict(
+            (n, float(x))
+            for n, x in getattr(_material(), metric.method)(
+                by_nuclide=True, **metric.kwargs
+            ).items()
+            if x > 0
+        )
+
+    def _origins(values, total):
+        # the metric of each origin, tracing the largest radionuclides first
+        # until _PATHWAY_COVERAGE of the total, or the deadline, is reached
+        rv = PKDict(origins=PKDict(), skipped=[], traced=0.0)
+        for n, x in sorted(values.items(), key=lambda y: -y[1]):
+            if rv.traced >= _PATHWAY_COVERAGE * total:
+                break
+            r = _pathway_trace(step, n, is_cached_only=time.monotonic() > step.deadline)
+            if r is None:
+                break
+            rv.traced += x
+            if r.notes:
+                rv.skipped.append(n)
+                continue
+            for y, f in r.fractions.items():
+                y = _pathway_element(y) if args.by_element else y
+                rv.origins[y] = rv.origins.get(y, 0.0) + x * f
+        return rv
+
+    def _waste_class():
+        # POSIT: slab.py.jinja waste_timeseries classifies every layer as
+        # activated metal (WASTE_METAL_LAYERS), which the NRC limits of
+        # long-lived radionuclides like Nb94 are for. The run checks this
+        # against _classify_from_ratios (classification_check_ok), which
+        # `_nrc_class` and layerFindings.js nrcClass port, so they should agree.
+        return str(_material().waste_classification(metal=True))
+
     m = _PATHWAY_METRICS[args.metric]
-    v = PKDict(
-        (n, float(x))
-        for n, x in getattr(
-            step.pathways.get_material(step.material_id, timestep_index=step.step),
-            m.method,
-        )(by_nuclide=True, **m.kwargs).items()
-        if x > 0
-    )
+    v = _metric(m)
     t = sum(v.values())
-    o = PKDict()
-    k = []
-    c = 0.0
-    for n, x in sorted(v.items(), key=lambda y: -y[1]):
-        if c >= _PATHWAY_COVERAGE * t:
-            break
-        r = _pathway_trace(step, n, is_cached_only=time.monotonic() > step.deadline)
-        if r is None:
-            break
-        c += x
-        if r.notes:
-            k.append(n)
-            continue
-        for y, f in r.fractions.items():
-            y = _pathway_element(y) if args.by_element else y
-            o[y] = o.get(y, 0.0) + x * f
+    o = _origins(v, t)
     n = _pathway_rows(v, t)
     p = _pathway_composition(step, args.by_element)
-    o = _pathway_rows(o, t)
-    for x in o:
+    r = _pathway_rows(o.origins, t)
+    for x in r:
         x.composition = p.get(x.name)
     rv = PKDict(
         byElement=bool(args.by_element),
@@ -783,22 +1425,17 @@ def _pathway_analysis(args, step):
             if (y := step.traces.get(x.name)) and not y.notes
         ),
         radionuclides=n,
-        rows=o,
-        skipped=sorted(k),
+        rows=r,
+        skipped=sorted(o.skipped),
         total=t,
         traces=step.new_traces,
         units=m.units,
-        untraced=PKDict(percent=(t - c) / t * 100 if t > 0 else 0.0, value=t - c),
+        untraced=PKDict(
+            percent=(t - o.traced) / t * 100 if t > 0 else 0.0, value=t - o.traced
+        ),
     )
     if args.metric == "waste_disposal_rating":
-        # POSIT: slab.py.jinja waste_timeseries classifies every layer as
-        # activated metal (WASTE_METAL_LAYERS), which the NRC limits of
-        # long-lived radionuclides like Nb94 are for
-        rv.wasteClass = str(
-            step.pathways.get_material(
-                step.material_id, timestep_index=step.step
-            ).waste_classification(metal=True)
-        )
+        rv.wasteClass = _waste_class()
     return rv
 
 
@@ -912,7 +1549,7 @@ def _pathway_inputs(run_dir, report):
             `_pathway_layer`), empty if any is missing
     """
     # POSIT: slab.py.jinja DEPLETION_RUN_DIR and R2S_ACTIVATION_DIR
-    d = run_dir.join("slab", _slab_model(report), "depletion_run")
+    d = run_dir.join("slab", report_parts(report).blanket, "depletion_run")
     f = _SIM_DATA.PATHWAY_FILES
     rv = [
         d.join(f.chain),
@@ -926,7 +1563,7 @@ def _pathway_inputs(run_dir, report):
 
 
 def _pathway_layer(data):
-    """The material's layer in the run's material map
+    """The material's layer of a run, see `material_layer`
 
     The run records it with the pathway inputs, so the analysis is of the
     layer the run put the material in.
@@ -936,10 +1573,7 @@ def _pathway_layer(data):
     Returns:
         str: material name in the material map
     """
-    # POSIT: slab.py.jinja puts the material in the armor if it is plasma
-    # facing, else in the structure, which is the First_Wall layer of
-    # cell_material_map.csv; as VNeutronics.vue layerMaterial
-    return "Armor" if data.models.material.is_plasma_facing == "1" else "First_Wall"
+    return material_layer(data.models.material.is_plasma_facing == "1")
 
 
 @contextlib.contextmanager
@@ -1150,7 +1784,7 @@ def _plot_from_file(plot_json, material_id, report, stat):
         legend.append(f"{n}high")
     return PKDict(
         material_id=material_id,
-        title=_REPORT_TITLE[_report_type(report)][stat],
+        title=_REPORT_TITLE[stat],
         xlabel=_label(plot_json.xlabel),
         ylabel=_label(plot_json.ylabel),
         plot_type=plot_json.type or "linear",
@@ -1172,10 +1806,6 @@ def _report_group(stat):
     raise AssertionError(f"no report group stat={stat}")
 
 
-def _report_type(report):
-    return re.sub(r"(\w+S)(labAnimation)", r"s\2", report)
-
-
 def _save_summary_to_database(run_dir, report, stats):
 
     def _summary_from_csv():
@@ -1187,7 +1817,7 @@ def _save_summary_to_database(run_dir, report, stats):
 
         p = run_dir.join(
             "slab",
-            _slab_model(report),
+            report_parts(report).blanket,
             "neutronics_results",
             "OB_1_b6",
             "summary_results.csv",
@@ -1202,13 +1832,24 @@ def _save_summary_to_database(run_dir, report, stats):
 
     i = sirepo.simulation_db.read_json(run_dir.join(template_common.INPUT_BASE_NAME))
     m = int(i.models.material.material_id)
+    # an impurity run is only compared with the other, so only the plots the
+    # comparison reads are stored, without their images, see
+    # sim_api.cortex._sim_impurity_comparison
+    compared = (
+        None
+        if report_parts(report).impurity is None
+        else frozenset(
+            pykern.pkio.py_path(x).purebasename
+            for x in impurity_comparison_files(_pathway_layer(i)).values()
+        )
+    )
     summary = PKDict(
         material_id=m,
         model=report,
         version=SIM_VERSION[report],
         completed=pykern.pkcompat.utcnow(),
         plots=[],
-        values=_summary_from_csv(),
+        values=_summary_from_csv() if compared is None else [],
     )
     # one file, so the database side never sees a partial result
     # POSIT: sim_api.cortex.check_for_sim_summary reads this zip and extracts
@@ -1216,6 +1857,8 @@ def _save_summary_to_database(run_dir, report, stats):
     z = run_dir.join("summary.zip")
     with zipfile.ZipFile(str(z), "w", zipfile.ZIP_DEFLATED) as f:
         for s in stats:
+            if compared is not None and s not in compared:
+                continue
             d = pykern.pkjson.load_any(
                 pykern.pkio.read_text(run_dir.join(_json_filename(s)))
             )
@@ -1227,27 +1870,18 @@ def _save_summary_to_database(run_dir, report, stats):
             p = _plot_from_file(d, m, report, s)
             p.csv = csv_from_plot(p)
             summary.plots.append(p)
-            f.write(str(run_dir.join(_png_filename(s))), f"{s}.png")
-        for s in STATEPOINTS:
-            f.write(str(run_dir.join(f"{s}.hdf5")), f"{s}.hdf5")
-        p = _pathway_inputs(run_dir, report)
-        for x in p:
-            f.write(str(x), x.basename)
-        if p:
-            f.writestr(_SIM_DATA.PATHWAY_FILES.layer, _pathway_layer(i))
+            if compared is None:
+                f.write(str(run_dir.join(_png_filename(s))), f"{s}.png")
+        if compared is None:
+            for s in STATEPOINTS:
+                f.write(str(run_dir.join(f"{s}.hdf5")), f"{s}.hdf5")
+            p = _pathway_inputs(run_dir, report)
+            for x in p:
+                f.write(str(x), x.basename)
+            if p:
+                f.writestr(_SIM_DATA.PATHWAY_FILES.layer, _pathway_layer(i))
         f.writestr(_SIM_DATA.SUMMARY_JSON, pykern.pkjson.dump_str(summary))
     _SIM_DATA.lib_file_write(_SIM_DATA.summary_file_from_parts(report, m), z)
-
-
-def _slab_model(report):
-    """The slab model of a report, which names its directories and inputs
-
-    Args:
-        report (str): one of `SIM_VERSION`, e.g. hcpbSlabAnimation
-    Returns:
-        str: e.g. HCPB
-    """
-    return re.search(r"(\w+)SlabAnimation", report).group(1).upper()
 
 
 # ------------------------------------------------------------------
@@ -1255,7 +1889,7 @@ def _slab_model(report):
 
 
 def _cost_geometry(is_plasma_facing):
-    g = _COST_GEOMETRY_ARMOR if is_plasma_facing else _COST_GEOMETRY_FIRST_WALL
+    g = _COST_GEOMETRY[material_layer(is_plasma_facing)]
     return cortex_tea.component_def.build_geometry(
         Cc_map=_COST_UNIT_COEFF_MAP,
         Cs_map=_COST_UNIT_COEFF_MAP,

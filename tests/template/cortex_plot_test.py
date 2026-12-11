@@ -67,7 +67,7 @@ def test_report_group():
 
     c = sirepo.template.cortex
     g = PKDict()
-    for k in c._REPORT_TITLE.slabAnimation:
+    for k in c._REPORT_TITLE:
         if c.report_is_listed(k):
             d = c._report_group(k)
             pkunit.pkok(d.description, "no description stat={}", k)
@@ -167,7 +167,7 @@ def test_waste_plot():
         )
         s = [
             k
-            for k in sirepo.template.cortex._REPORT_TITLE.slabAnimation
+            for k in sirepo.template.cortex._REPORT_TITLE
             if k.startswith(_WASTE_PREFIX)
         ]
         g["plot_waste_wdr_per_layer"](

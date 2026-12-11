@@ -9,6 +9,7 @@ from pykern.pkdebug import pkdc, pkdlog, pkdp
 import contextlib
 import pykern.pkio
 import pykern.sql_db
+import re
 import sirepo.sim_data
 import sirepo.srdb
 import sirepo.template.cortex
@@ -33,6 +34,12 @@ _OLD_PROPERTY_COLUMNS = PKDict(
     temperature_k="Temperature [K]",
     neutron_fluence_1_cm2="Neutron Fluence [1/cm²]",
 )
+
+#: saved impurity comparison of a neutronics report, see `impurity_results_dir`
+_IMPURITY_RESULTS_DIR = "impurity"
+
+#: a part of a `cortexdb_path`: a plain name, so it can't leave its directory
+_PATH_PART_RE = re.compile(r"^\w[\w.-]*$")
 
 #: saved pathway analysis results of a run, see `pathway_results_dir`
 _PATHWAY_RESULTS_DIR = "pathway"
@@ -98,6 +105,28 @@ def all_materials():
         ]
 
 
+def check_material_access(material_id, is_public, uid):
+    """The user owns the material, or it is public and viewed as such
+
+    Args:
+        material_id (int or str): material
+        is_public (bool): viewed as a public material
+        uid (str): user
+    Raises:
+        sirepo.util.NotFound: no such material for the user
+    """
+    with _session() as s:
+        try:
+            if is_public:
+                _public_material_by_id(s, material_id)
+            else:
+                _material_by_id(s, material_id, uid)
+        except pykern.sql_db.NoRows:
+            raise sirepo.util.NotFound(
+                f"material_id={material_id} is_public={is_public} uid={uid}"
+            )
+
+
 def cortexdb_path(material_id, *paths):
     """Path to a material's stored sim output: plot csv, png and hdf5 files
 
@@ -105,11 +134,16 @@ def cortexdb_path(material_id, *paths):
 
     Args:
         material_id (int or str): material
-        paths (str): optional model and file name within the material's directory
+        paths (str): optional model and file name within the material's
+            directory, each a plain name
     Returns:
         py.path: path, which may not exist
     """
-    return sirepo.srdb.root().join(_CORTEXDB_DIR, str(material_id), *paths)
+    rv = [str(material_id), *paths]
+    for x in rv:
+        if not isinstance(x, str) or not _PATH_PART_RE.search(x):
+            raise AssertionError(f"invalid cortexdb path part={x!r}")
+    return sirepo.srdb.root().join(_CORTEXDB_DIR, *rv)
 
 
 def db_upgrade():
@@ -335,8 +369,11 @@ def format_material_detail(material_id, is_public, uid):
             p for p in m.properties if not p.property_name.startswith("composition")
         ],
     )
-    for c in res.components:
+    x = [(c.target_pct, c.min_pct, c.max_pct) for c in res.components]
+    for c, r in zip(res.components, sirepo.template.cortex.impurity_kinds(x)):
         c.material_component_name = c.material_component_name.capitalize()
+        c.impurity_kind = r
+    res.impurity_runs = sirepo.template.cortex.impurity_runs(x)
     for p in m.properties:
         if "vals" in p and len(p.vals):
             _add_property_values(p)
@@ -477,14 +514,29 @@ def insert_materials(parsed, uid):
         return [_insert_one(s, p, uid) for p in parsed]
 
 
+def impurity_results_dir(material_id, model):
+    """Directory of a neutronics report's saved impurity comparison
+
+    sim_api.cortex saves it the first time it is computed for the impurity
+    runs, which it is stamped with.
+
+    Args:
+        material_id (int or str): material
+        model (str): one of template.cortex.NEUTRONICS_REPORTS
+    Returns:
+        py.path: directory, which may not exist
+    """
+    return cortexdb_path(material_id, model, _IMPURITY_RESULTS_DIR)
+
+
 def list_materials(uid, model=DEFAULT_LIST_MODEL):
     """The materials of uid with the summary values of model
 
     Args:
         uid (str): owner of the materials
-        model (str): report, which has a summary in `SIM_VERSION`
+        model (str): one of `NEUTRONICS_REPORTS`
     """
-    if model not in sirepo.template.cortex.SIM_VERSION:
+    if model not in sirepo.template.cortex.NEUTRONICS_REPORTS:
         raise sirepo.util.BadRequest(f"invalid model={model}")
 
     def _sim_summary_values(session, material_id):
@@ -602,6 +654,9 @@ def load_summary(material_id, is_public, uid):
             if r.model not in sirepo.template.cortex.SIM_VERSION:
                 continue
             if not sirepo.template.cortex.report_is_listed(r.stat):
+                continue
+            # only compared by sim_api.cortex._sim_impurity_comparison
+            if sirepo.template.cortex.report_parts(r.model).impurity:
                 continue
             p = plot_csv_path(r.material_id, r.model, r.stat)
             # POSIT: sim_api.cortex.check_for_sim_summary writes the csv after
