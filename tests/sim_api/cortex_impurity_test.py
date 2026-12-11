@@ -107,7 +107,7 @@ def test_impurity_components():
         f([_c("w", 0.5), _c("ta", 0.5), _c("re", 99.0, 0.0, 100.0)], "max")
     with pkunit.pkexcept("only impurities"):
         f([_c("re", 100.0, 0.0, 100.0)], "min")
-    r = sirepo.template.cortex.impurity_roles
+    r = sirepo.template.cortex.impurity_kinds
     pkunit.pkeq(
         ["balance", None, None, None] + ["impurity"] * 5,
         r([(c.percent, c.min_percent, c.max_percent) for c in s]),

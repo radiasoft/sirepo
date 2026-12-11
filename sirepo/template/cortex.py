@@ -616,24 +616,8 @@ def impurity_comparison_files(layer):
     return rv
 
 
-def impurity_report(report, impurity):
-    """The impurity report of a neutronics report
-
-    Args:
-        report (str): one of `NEUTRONICS_REPORTS`, e.g. hcpbSlabAnimation
-        impurity (str): max or min
-    Returns:
-        str: e.g. hcpbSlabMaxImpurityAnimation
-    """
-    if report not in _IMPURITY_REPORTS:
-        raise AssertionError(f"invalid report={report}")
-    if impurity not in _IMPURITY_REPORTS[report]:
-        raise AssertionError(f"invalid impurity={impurity}")
-    return _IMPURITY_REPORTS[report][impurity]
-
-
-def impurity_roles(components):
-    """What each component is in the impurity reports
+def impurity_kinds(components):
+    """What kind of component each is in the impurity reports
 
     An impurity is a component with a min of 0 and a max greater than 0. The
     balance is the largest component which isn't an impurity; it takes up the
@@ -653,6 +637,22 @@ def impurity_roles(components):
     return rv
 
 
+def impurity_report(report, impurity):
+    """The impurity report of a neutronics report
+
+    Args:
+        report (str): one of `NEUTRONICS_REPORTS`, e.g. hcpbSlabAnimation
+        impurity (str): max or min
+    Returns:
+        str: e.g. hcpbSlabMaxImpurityAnimation
+    """
+    if report not in _IMPURITY_REPORTS:
+        raise AssertionError(f"invalid report={report}")
+    if impurity not in _IMPURITY_REPORTS[report]:
+        raise AssertionError(f"invalid impurity={impurity}")
+    return _IMPURITY_REPORTS[report][impurity]
+
+
 def impurity_runs(components):
     """Impurity runs a material needs for the comparison
 
@@ -662,13 +662,13 @@ def impurity_runs(components):
 
     Args:
         components (list): (percent, min, max) of each component, as
-            `impurity_roles`
+            `impurity_kinds`
     Returns:
         list: max and min, only min, or empty if there are no impurities
     """
     x = [
         c[0] == c[2]
-        for c, r in zip(components, impurity_roles(components))
+        for c, r in zip(components, impurity_kinds(components))
         if r == "impurity"
     ]
     if not x:
@@ -821,49 +821,76 @@ def stateless_compute_impurity_comparison(data, **kwargs):
             and plots (list of PKDict name, title, xlabel, ylabel, csv (the
             values of each run, see `csv_from_plot`) and png (base64))
     """
-    a = data.args
-    layer = _IMPURITY_LAYERS[a.layer]
-    t = PKDict()
-    for i in ("max", "min"):
-        t[i] = PKDict({k: _impurity_table(v) for k, v in a[i].items()})
-    if sorted(t.max) != sorted(t.min):
-        raise AssertionError("max and min runs have different files")
+
+    def _csv(years, series):
+        # the values of both runs, as drawn by _impurity_png
+        rv = PKDict(legend=[""], points=[years.tolist()], xlabel=_IMPURITY_XLABEL)
+        for x in series:
+            for i in ("max", "min"):
+                rv.legend.append(_impurity_label(x, i))
+                rv.points.append(x[i].tolist())
+        return csv_from_plot(rv)
+
+    def _plot(name, max_table, min_table):
+        x = _IMPURITY_PLOTS[name]
+        # a waste plot has each limit, the others the layer's column
+        c = _IMPURITY_LIMITS if x.is_waste else PKDict({layer[name]: None})
+        s = [
+            PKDict(label=v, max=max_table.columns[n], min=min_table.columns[n])
+            for n, v in c.items()
+        ]
+        return PKDict(
+            csv=_csv(max_table.years, s),
+            name=name,
+            png=base64.b64encode(
+                _impurity_png(
+                    max_table.years,
+                    s,
+                    f"{x.title} - {layer.title}",
+                    x.ylabel,
+                    is_waste=x.is_waste,
+                ),
+            ).decode(),
+            title=x.title,
+            xlabel=_IMPURITY_XLABEL,
+            ylabel=x.ylabel,
+        )
+
+    def _table(text):
+        # years and columns (by legend) of a run's plot csv as numpy arrays
+        p = plot_from_csv(text)
+        return PKDict(
+            columns=PKDict(
+                (k, numpy.array(v)) for k, v in zip(p.legend[1:], p.points[1:])
+            ),
+            years=numpy.array(p.points[0]),
+        )
+
+    def _tables(args):
+        # the csv files of both runs, checked they're comparable
+        rv = PKDict(
+            (i, PKDict((k, _table(v)) for k, v in args[i].items()))
+            for i in ("max", "min")
+        )
+        if sorted(rv.max) != sorted(rv.min):
+            raise AssertionError("max and min runs have different files")
+        for k in rv.max:
+            if not numpy.array_equal(rv.max[k].years, rv.min[k].years):
+                raise AssertionError(f"{k} max and min runs have different times")
+        return rv
+
+    layer = _IMPURITY_LAYERS[data.args.layer]
+    t = _tables(data.args)
     rv = PKDict(classes=PKDict(), layer=layer.title, plots=[], sameScaledClasses=False)
     for k, x in _IMPURITY_PLOTS.items():
         if k not in t.max:
             continue
-        if not numpy.array_equal(t.max[k].years, t.min[k].years):
-            raise AssertionError(f"{k} max and min runs have different times")
         if x.is_waste:
             rv.classes[k] = PKDict(
                 rows=_impurity_classes(t.max[k], t.min[k]),
                 title=x.classes_title,
             )
-            c = _IMPURITY_LIMITS
-        else:
-            c = PKDict({layer[k]: None})
-        s = [
-            PKDict(label=v, max=t.max[k].columns[n], min=t.min[k].columns[n])
-            for n, v in c.items()
-        ]
-        rv.plots.append(
-            PKDict(
-                csv=_impurity_csv(t.max[k].years, s),
-                name=k,
-                png=base64.b64encode(
-                    _impurity_png(
-                        t.max[k].years,
-                        s,
-                        f"{x.title} - {layer.title}",
-                        x.ylabel,
-                        is_waste=x.is_waste,
-                    ),
-                ).decode(),
-                title=x.title,
-                xlabel=_IMPURITY_XLABEL,
-                ylabel=x.ylabel,
-            ),
-        )
+        rv.plots.append(_plot(k, t.max[k], t.min[k]))
     if "waste_struct_scaled" in rv.classes and (
         rv.classes.waste_struct_scaled.rows == rv.classes.waste.rows
     ):
@@ -1071,7 +1098,8 @@ def _impurity_classes(max_table, min_table):
     """NRC class of each run at `_IMPURITY_COOLING_SECONDS`
 
     Args:
-        max_table (PKDict): waste summary of the max run, see `_impurity_table`
+        max_table (PKDict): waste summary of the max run: years and columns
+            (numpy arrays), see stateless_compute_impurity_comparison
         min_table (PKDict): of the min run
     Returns:
         list: PKDict coolingSeconds (of the table, the runs' nearest time is
@@ -1100,7 +1128,7 @@ def _impurity_classes(max_table, min_table):
 def _impurity_components(components, impurity):
     """The material's components for an impurity report
 
-    The impurities (see `impurity_roles`) are set to their max
+    The impurities (see `impurity_kinds`) are set to their max
     (impurity="max") or 0 ("min"), and the change goes to the balance. Every
     other component keeps its percent.
 
@@ -1115,7 +1143,7 @@ def _impurity_components(components, impurity):
     rv = [PKDict(c) for c in components]
     if impurity is None:
         return rv
-    r = impurity_roles(
+    r = impurity_kinds(
         [(c.percent, c.get("min_percent"), c.get("max_percent")) for c in rv]
     )
     if "balance" not in r:
@@ -1137,23 +1165,6 @@ def _impurity_components(components, impurity):
             b.percent,
         )
     return rv
-
-
-def _impurity_csv(years, series):
-    """The values of both runs, as drawn by `_impurity_png`
-
-    Args:
-        years (numpy.array): time after irradiation
-        series (list): see `_impurity_png`
-    Returns:
-        str: csv, see `csv_from_plot`
-    """
-    rv = PKDict(legend=[""], points=[years.tolist()], xlabel=_IMPURITY_XLABEL)
-    for x in series:
-        for i in ("max", "min"):
-            rv.legend.append(_impurity_label(x, i))
-            rv.points.append(x[i].tolist())
-    return csv_from_plot(rv)
 
 
 def _impurity_label(series, impurity):
@@ -1193,6 +1204,40 @@ def _impurity_png(years, series, title, ylabel, is_waste=False):
     import matplotlib.figure
     import matplotlib.ticker
 
+    def _curves(values, ratios):
+        for i, x in enumerate(series):
+            c = f"C{i}"
+            m = _positive(x.max)
+            n = _positive(x.min)
+            values.plot(years, m, color=c, label=_impurity_label(x, "max"))
+            values.plot(
+                years, n, color=c, linestyle="--", label=_impurity_label(x, "min")
+            )
+            ratios.plot(years, _ratio(m, n), color=c, label=x.label)
+
+    def _milestones(values, ratios):
+        # as the run's plots: dashed lines on both panels, labeled on the top one
+        for t, label in _IMPURITY_MILESTONES:
+            for x in values, ratios:
+                x.axvline(
+                    t / _SECONDS_PER_YEAR,
+                    color="gray",
+                    linestyle="--",
+                    linewidth=1,
+                    alpha=0.6,
+                )
+            values.text(
+                t / _SECONDS_PER_YEAR,
+                0.98,
+                label,
+                transform=values.get_xaxis_transform(),
+                rotation=90,
+                va="top",
+                ha="right",
+                fontsize=8,
+                alpha=0.8,
+            )
+
     def _positive(values):
         # not drawn on a log scale
         return numpy.where(values > 0, values, numpy.nan)
@@ -1206,94 +1251,63 @@ def _impurity_png(years, series, title, ylabel, is_waste=False):
         )
         return numpy.where(x > t, m / n, numpy.nan)
 
+    def _ratios_axis(ratios):
+        ratios.axhline(1, color="black", linewidth=0.8)
+        ratios.set_xscale("log")
+        ratios.set_yscale("log")
+        y = ratios.get_ylim()
+        if y[1] / y[0] < 10:
+            _ratios_linear(ratios)
+        else:
+            ratios.yaxis.set_major_formatter(
+                matplotlib.ticker.FuncFormatter(lambda y, _: f"×{y:g}"),
+            )
+            # unlabeled: they'd overlap
+            ratios.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+        ratios.set_xlabel(_IMPURITY_XLABEL)
+        ratios.set_ylabel("Max / no impurities")
+        ratios.grid(True, which="both", alpha=0.3)
+
+    def _ratios_linear(ratios):
+        # within a decade a log axis is nearly linear, and its ticks are
+        # minor ones with too few digits to tell apart (e.g. ×1 ×1 ×1)
+        ratios.set_yscale("linear")
+        # the panel is short, the default would give two ticks. Steps of
+        # 1, 2 or 5 times a power of ten need exactly that power's digits.
+        ratios.yaxis.set_major_locator(
+            matplotlib.ticker.MaxNLocator(nbins=5, steps=[1, 2, 5, 10]),
+        )
+        t = ratios.yaxis.get_major_locator().tick_values(*ratios.get_ylim())
+        n = max(0, -math.floor(math.log10(t[1] - t[0]) + 1e-9))
+        ratios.yaxis.set_major_formatter(
+            matplotlib.ticker.FuncFormatter(lambda y, _: f"×{y:.{n}f}"),
+        )
+
+    def _values_axis(values):
+        if is_waste:
+            # as slab.py.jinja _plot_waste_summary_one: the limit and a reference
+            values.axhline(_WASTE_LIMIT, color="black", linestyle="--", linewidth=1)
+            values.axhline(
+                _NRC_TABLE1_CLASS_A, color="black", linestyle=":", linewidth=1
+            )
+        values.set_yscale("log")
+        values.set_ylabel(ylabel)
+        values.set_title(title)
+        values.grid(True, alpha=0.3)
+        values.legend(fontsize="x-small", ncol=2 if len(series) > 1 else 1)
+
     # the size of most of the run's plots (about 2180 x 1170 pixels)
     f = matplotlib.figure.Figure(figsize=(11, 6), dpi=200)
     matplotlib.backends.backend_agg.FigureCanvasAgg(f)
-    a, d = f.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": [2, 1]})
-    for i, x in enumerate(series):
-        c = f"C{i}"
-        m = _positive(x.max)
-        n = _positive(x.min)
-        a.plot(years, m, color=c, label=_impurity_label(x, "max"))
-        a.plot(years, n, color=c, linestyle="--", label=_impurity_label(x, "min"))
-        d.plot(years, _ratio(m, n), color=c, label=x.label)
-    # as the run's plots: dashed lines on both panels, labeled on the top one
-    for t, label in _IMPURITY_MILESTONES:
-        for x in a, d:
-            x.axvline(
-                t / _SECONDS_PER_YEAR,
-                color="gray",
-                linestyle="--",
-                linewidth=1,
-                alpha=0.6,
-            )
-        a.text(
-            t / _SECONDS_PER_YEAR,
-            0.98,
-            label,
-            transform=a.get_xaxis_transform(),
-            rotation=90,
-            va="top",
-            ha="right",
-            fontsize=8,
-            alpha=0.8,
-        )
-    if is_waste:
-        # as slab.py.jinja _plot_waste_summary_one: the limit and a reference
-        a.axhline(_WASTE_LIMIT, color="black", linestyle="--", linewidth=1)
-        a.axhline(_NRC_TABLE1_CLASS_A, color="black", linestyle=":", linewidth=1)
-    a.set_yscale("log")
-    a.set_ylabel(ylabel)
-    a.set_title(title)
-    a.grid(True, alpha=0.3)
-    a.legend(fontsize="x-small", ncol=2 if len(series) > 1 else 1)
-    d.axhline(1, color="black", linewidth=0.8)
-    d.set_xscale("log")
-    d.set_yscale("log")
-    y = d.get_ylim()
-    if y[1] / y[0] < 10:
-        # within a decade a log axis is nearly linear, and its ticks are
-        # minor ones with too few digits to tell apart (e.g. ×1 ×1 ×1)
-        d.set_yscale("linear")
-        # the panel is short, the default would give two ticks. Steps of
-        # 1, 2 or 5 times a power of ten need exactly that power's digits.
-        d.yaxis.set_major_locator(
-            matplotlib.ticker.MaxNLocator(nbins=5, steps=[1, 2, 5, 10]),
-        )
-        t = d.yaxis.get_major_locator().tick_values(*d.get_ylim())
-        n = max(0, -math.floor(math.log10(t[1] - t[0]) + 1e-9))
-        d.yaxis.set_major_formatter(
-            matplotlib.ticker.FuncFormatter(lambda y, _: f"×{y:.{n}f}"),
-        )
-    else:
-        d.yaxis.set_major_formatter(
-            matplotlib.ticker.FuncFormatter(lambda y, _: f"×{y:g}"),
-        )
-        # unlabeled: they'd overlap
-        d.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-    d.set_xlabel(_IMPURITY_XLABEL)
-    d.set_ylabel("Max / no impurities")
-    d.grid(True, which="both", alpha=0.3)
+    v, r = f.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": [2, 1]})
+    _curves(v, r)
+    _milestones(v, r)
+    _values_axis(v)
+    _ratios_axis(r)
     f.tight_layout()
     b = io.BytesIO()
     f.savefig(b, format="png")
     return b.getvalue()
-
-
-def _impurity_table(text):
-    """Parse a plot csv written by a run
-
-    Args:
-        text (str): csv whose first column is the time after irradiation
-            in years, e.g. waste_summary_<layer>.csv
-    Returns:
-        PKDict: years (numpy array) and columns (PKDict name to numpy array)
-    """
-    p = plot_from_csv(text)
-    return PKDict(
-        columns=PKDict((k, numpy.array(v)) for k, v in zip(p.legend[1:], p.points[1:])),
-        years=numpy.array(p.points[0]),
-    )
 
 
 def _json_filename(stat):
@@ -1307,7 +1321,7 @@ def _nrc_class(columns, index):
     layerFindings.js nrcClass, so a change to one is a change to both
 
     Args:
-        columns (PKDict): waste summary columns, see `_impurity_table`
+        columns (PKDict): waste summary columns (numpy arrays) by name
         index (int): row
     Returns:
         str: Class A, Class B, Class C or GTCC
@@ -1348,36 +1362,55 @@ def _pathway_analysis(args, step):
     Returns:
         PKDict: see `stateful_compute_pathway_analysis`
     """
+
+    def _material():
+        return step.pathways.get_material(step.material_id, timestep_index=step.step)
+
+    def _metric(metric):
+        # the metric of each radionuclide, without the ones that have none
+        return PKDict(
+            (n, float(x))
+            for n, x in getattr(_material(), metric.method)(
+                by_nuclide=True, **metric.kwargs
+            ).items()
+            if x > 0
+        )
+
+    def _origins(values, total):
+        # the metric of each origin, tracing the largest radionuclides first
+        # until _PATHWAY_COVERAGE of the total, or the deadline, is reached
+        rv = PKDict(origins=PKDict(), skipped=[], traced=0.0)
+        for n, x in sorted(values.items(), key=lambda y: -y[1]):
+            if rv.traced >= _PATHWAY_COVERAGE * total:
+                break
+            r = _pathway_trace(step, n, is_cached_only=time.monotonic() > step.deadline)
+            if r is None:
+                break
+            rv.traced += x
+            if r.notes:
+                rv.skipped.append(n)
+                continue
+            for y, f in r.fractions.items():
+                y = _pathway_element(y) if args.by_element else y
+                rv.origins[y] = rv.origins.get(y, 0.0) + x * f
+        return rv
+
+    def _waste_class():
+        # POSIT: slab.py.jinja waste_timeseries classifies every layer as
+        # activated metal (WASTE_METAL_LAYERS), which the NRC limits of
+        # long-lived radionuclides like Nb94 are for. The run checks this
+        # against _classify_from_ratios (classification_check_ok), which
+        # `_nrc_class` and layerFindings.js nrcClass port, so they should agree.
+        return str(_material().waste_classification(metal=True))
+
     m = _PATHWAY_METRICS[args.metric]
-    v = PKDict(
-        (n, float(x))
-        for n, x in getattr(
-            step.pathways.get_material(step.material_id, timestep_index=step.step),
-            m.method,
-        )(by_nuclide=True, **m.kwargs).items()
-        if x > 0
-    )
+    v = _metric(m)
     t = sum(v.values())
-    o = PKDict()
-    k = []
-    c = 0.0
-    for n, x in sorted(v.items(), key=lambda y: -y[1]):
-        if c >= _PATHWAY_COVERAGE * t:
-            break
-        r = _pathway_trace(step, n, is_cached_only=time.monotonic() > step.deadline)
-        if r is None:
-            break
-        c += x
-        if r.notes:
-            k.append(n)
-            continue
-        for y, f in r.fractions.items():
-            y = _pathway_element(y) if args.by_element else y
-            o[y] = o.get(y, 0.0) + x * f
+    o = _origins(v, t)
     n = _pathway_rows(v, t)
     p = _pathway_composition(step, args.by_element)
-    o = _pathway_rows(o, t)
-    for x in o:
+    r = _pathway_rows(o.origins, t)
+    for x in r:
         x.composition = p.get(x.name)
     rv = PKDict(
         byElement=bool(args.by_element),
@@ -1392,24 +1425,17 @@ def _pathway_analysis(args, step):
             if (y := step.traces.get(x.name)) and not y.notes
         ),
         radionuclides=n,
-        rows=o,
-        skipped=sorted(k),
+        rows=r,
+        skipped=sorted(o.skipped),
         total=t,
         traces=step.new_traces,
         units=m.units,
-        untraced=PKDict(percent=(t - c) / t * 100 if t > 0 else 0.0, value=t - c),
+        untraced=PKDict(
+            percent=(t - o.traced) / t * 100 if t > 0 else 0.0, value=t - o.traced
+        ),
     )
     if args.metric == "waste_disposal_rating":
-        # POSIT: slab.py.jinja waste_timeseries classifies every layer as
-        # activated metal (WASTE_METAL_LAYERS), which the NRC limits of
-        # long-lived radionuclides like Nb94 are for. The run checks this
-        # against _classify_from_ratios (classification_check_ok), which
-        # `_nrc_class` and layerFindings.js nrcClass port, so they should agree.
-        rv.wasteClass = str(
-            step.pathways.get_material(
-                step.material_id, timestep_index=step.step
-            ).waste_classification(metal=True)
-        )
+        rv.wasteClass = _waste_class()
     return rv
 
 

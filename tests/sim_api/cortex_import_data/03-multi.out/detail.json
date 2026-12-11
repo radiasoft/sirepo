@@ -3,7 +3,7 @@
         "can_be_public": false,
         "components": [
             {
-                "impurity_role": "balance",
+                "impurity_kind": "balance",
                 "material_component_id": 25002,
                 "material_component_name": "Fe",
                 "material_id": 3001,
@@ -12,7 +12,7 @@
                 "target_pct": 89.8
             },
             {
-                "impurity_role": null,
+                "impurity_kind": null,
                 "material_component_id": 26002,
                 "material_component_name": "Cr",
                 "material_id": 3001,
@@ -21,7 +21,7 @@
                 "target_pct": 9.0
             },
             {
-                "impurity_role": null,
+                "impurity_kind": null,
                 "material_component_id": 27002,
                 "material_component_name": "W",
                 "material_id": 3001,
@@ -30,7 +30,7 @@
                 "target_pct": 1.0
             },
             {
-                "impurity_role": null,
+                "impurity_kind": null,
                 "material_component_id": 28002,
                 "material_component_name": "V",
                 "material_id": 3001,

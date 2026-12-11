@@ -193,7 +193,7 @@
      materialName: String,
      isPlasmaFacing: Boolean,
      // the material's components: material_component_name, target_pct, min_pct,
-     // max_pct and impurity_role (impurity, balance or null)
+     // max_pct and impurity_kind (impurity, balance or null)
      components: Array,
      // impurity runs the material needs: max and min, or only min when its
      // own run has the impurities at their max, see
@@ -291,7 +291,7 @@
  const hasImpurities = () => Boolean(
      simSummary.value
          && props.components
-         && props.components.some((c) => c.impurity_role === 'impurity')
+         && props.components.some((c) => c.impurity_kind === 'impurity')
          && (! isViewing() || (comparedRuns.value.max && comparedRuns.value.min))
  );
 

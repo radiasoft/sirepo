@@ -147,7 +147,7 @@
      // neutronics report, e.g. hcpbSlabAnimation
      neutronics: String,
      // the material's components: material_component_name, target_pct, min_pct,
-     // max_pct and impurity_role (impurity, balance or null)
+     // max_pct and impurity_kind (impurity, balance or null)
      components: Array,
      // summary sims compared: max (the material's own run if impurityRuns
      // doesn't have max) and min, undefined if not run
@@ -176,12 +176,12 @@
  // VRunSim's state of each run
  const sims = reactive({ max: {}, min: {} });
 
- // the server's roles, see sirepo.template.cortex impurity_roles
+ // the server's kinds, see sirepo.template.cortex impurity_kinds
  const balance = computed(() => props.components.find(
-     (c) => c.impurity_role === 'balance')?.material_component_name || '');
+     (c) => c.impurity_kind === 'balance')?.material_component_name || '');
 
  const impurities = computed(() => props.components.filter(
-     (c) => c.impurity_role === 'impurity'));
+     (c) => c.impurity_kind === 'impurity'));
 
  const classLabel = (c) => c.nrcClass + (c.fetterExceeds ? ' (Fetter > 1)' : '');
 
