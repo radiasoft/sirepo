@@ -286,10 +286,11 @@
  };
 
  // after the material's run, as the other tabs, which the comparison may use
- // as its max run; a viewer of a public material can't run the impurity runs,
- // so only once they have run
+ // as its max run, so it must be rerun first if it is out of date; a viewer of
+ // a public material can't run the impurity runs, so only once they have run
  const hasImpurities = () => Boolean(
      simSummary.value
+         && ! isSimOutOfDate()
          && props.components
          && props.components.some((c) => c.impurity_kind === 'impurity')
          && (! isViewing() || (comparedRuns.value.max && comparedRuns.value.min))
