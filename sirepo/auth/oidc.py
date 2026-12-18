@@ -54,7 +54,8 @@ class API(sirepo.quest.API):
         try:
             return await self._login_redirect(simulation_type)
         except sirepo.util.Forbidden:
-            _finish_pending(self)
+            if _finish_pending(self):
+                self.auth_db.commit()
             self.auth.login_fail_redirect(this_module, "oauth-state")
 
     async def _login_redirect(self, simulation_type):
@@ -97,7 +98,8 @@ class API(sirepo.quest.API):
         if not pending or not pending.is_pending_registration():
             self.auth.login_fail_redirect(this_module, "oauth-state")
         if not _same_context(self, pending.guest_uid):
-            _finish_pending(self)
+            if _finish_pending(self):
+                self.auth_db.commit()
             self.auth.login_fail_redirect(this_module, "oauth-state")
         if pending.simulation_type != req.type:
             raise sirepo.util.BadRequest("OIDC registration application mismatch")
@@ -113,6 +115,7 @@ class API(sirepo.quest.API):
         )
         if not _finish_pending(self):
             self.auth.login_fail_redirect(this_module, "oauth-state")
+        self.auth_db.commit()
         # Another browser may have completed registration since the callback.
         try:
             user, binding = _identity_user(self, identity)
@@ -145,12 +148,12 @@ class API(sirepo.quest.API):
         ):
             raise sirepo.util.Forbidden("invalid OIDC login state")
         pending = _pending(self)
-        if (
-            not pending
-            or not pending.is_pending_authorization()
-            or not _same_context(self, pending.guest_uid)
-        ):
+        if not pending or not pending.is_pending_authorization():
             raise sirepo.util.Forbidden("expired or consumed OIDC login state")
+        if not _same_context(self, pending.guest_uid):
+            if _finish_pending(self):
+                self.auth_db.commit()
+            raise sirepo.util.Forbidden("OIDC login context changed")
         login = pending.as_pkdict()
         # Clear the one-time values before network I/O, retaining the row for logout.
         claimed = (
@@ -183,6 +186,13 @@ class API(sirepo.quest.API):
             raise sirepo.util.Forbidden("invalid OIDC authorization issuer")
         async with _client() as client:
             metadata = await _metadata(client)
+            if (
+                metadata.get("authorization_response_iss_parameter_supported") is True
+                and params.get("iss") != _cfg.issuer
+            ):
+                raise sirepo.util.Forbidden(
+                    "missing or invalid OIDC authorization issuer"
+                )
             stage = "token exchange"
             try:
                 token_request = dict(

@@ -62,6 +62,7 @@ def service(request, tmp_path_factory):
         jwks_error=False,
         missing_claim=None,
         discovery_issuer=None,
+        iss_param_supported=False,
         malformed_discovery=False,
         malformed_endpoint=False,
         malformed_jwks=False,
@@ -117,6 +118,7 @@ def service(request, tmp_path_factory):
                             42 if p.malformed_endpoint else p.issuer + "/token"
                         ),
                         jwks_uri=p.issuer + "/jwks",
+                        authorization_response_iss_parameter_supported=p.iss_param_supported,
                     )
                 )
             if path.path == "/jwks":
@@ -485,7 +487,9 @@ def test_guest_simulations(service, registered_user, existing):
 
 
 def test_stale_registration(service, monkeypatch):
+    from pykern import pkunit
     import requests
+    import sqlite3
 
     p = service
     monkeypatch.setitem(p, "claims", {"sub": "stable", "email": "first@example.com"})
@@ -505,6 +509,14 @@ def test_stale_registration(service, monkeypatch):
             == "loginFail"
         )
         assert not _state(p, second).isLoggedIn
+        with sqlite3.connect(str(pkunit.work_dir().join("db", "auth.db"))) as db:
+            assert (
+                db.execute(
+                    "SELECT state FROM auth_oidc_login_t WHERE email=?",
+                    ("first@example.com",),
+                ).fetchall()
+                == []
+            )
         p.claims["email"] = "changed@example.com"
         _redirect(second.get(_authorize(p, second), allow_redirects=False))
         state = _state(p, second)
@@ -949,20 +961,62 @@ def test_expired_and_replaced_state(service):
 def test_discovery_issuer(service):
     from pykern import pkio, pkunit
     import requests
+    import sqlite3
+    import urllib.parse
 
-    service.discovery_issuer = "https://wrong.example"
     log = pkunit.work_dir().join("server.log")
-    offset = len(pkio.read_text(log))
-    try:
-        with requests.Session() as session:
+    with requests.Session() as session:
+        callback = _authorize(service, session)
+        old_state = urllib.parse.parse_qs(urllib.parse.urlsplit(callback).query)[
+            "state"
+        ][0]
+        service.discovery_issuer = "https://wrong.example"
+        offset = len(pkio.read_text(log))
+        try:
             _login_failure(
                 session.get(
                     service.url + "/auth-oidc-login/myapp", allow_redirects=False
                 )
             )
             assert "OIDC discovery failed" in pkio.read_text(log)[offset:]
-    finally:
-        service.discovery_issuer = None
+            with sqlite3.connect(str(pkunit.work_dir().join("db", "auth.db"))) as db:
+                assert (
+                    db.execute(
+                        "SELECT state FROM auth_oidc_login_t WHERE state=?",
+                        (old_state,),
+                    ).fetchall()
+                    == []
+                )
+        finally:
+            service.discovery_issuer = None
+
+
+def test_authorization_response_issuer(service, registered_user, monkeypatch):
+    import requests
+    import urllib.parse
+
+    p = service
+    with requests.Session() as session:
+        callback = _authorize(p, session)
+        _login_failure(
+            session.get(
+                callback + "&" + urllib.parse.urlencode(dict(iss="https://wrong.example")),
+                allow_redirects=False,
+            )
+        )
+        monkeypatch.setitem(p, "iss_param_supported", True)
+        callback = _authorize(p, session)
+        _login_failure(session.get(callback, allow_redirects=False))
+        callback = _authorize(p, session)
+        assert (
+            _redirect(
+                session.get(
+                    callback + "&" + urllib.parse.urlencode(dict(iss=p.issuer)),
+                    allow_redirects=False,
+                )
+            )
+            == "/myapp#/simulations"
+        )
 
 
 @pytest.mark.parametrize(
