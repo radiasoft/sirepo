@@ -19,9 +19,10 @@ Provider and callback URLs require HTTPS, except on ``localhost``,
 ``127.0.0.1`` and ``::1``. If Sirepo runs behind a reverse proxy, expose
 the OIDC routes on the application's public origin and preserve session cookies.
 
-Sirepo reads ``<issuer>/.well-known/openid-configuration``. The configured
-issuer must match the discovery document and the ID token exactly, including
-any path or trailing slash.
+Sirepo strips any trailing slash from the configured issuer when fetching
+``<issuer>/.well-known/openid-configuration``. The configured issuer must
+still match the discovery document and the ID token ``iss`` claim verbatim,
+including any path or trailing slash.
 
 The signed ID token must contain ``sub`` and the configured email claim.
 Sirepo accepts RS256, RS384, RS512, ES256, ES384 and ES512 signatures.
@@ -76,7 +77,7 @@ requested scopes (default ``openid:email:profile``) and must include ``openid``.
 By default, Sirepo requires the boolean claim ``email_verified=true``.
 Setting ``SIREPO_AUTH_OIDC_REQUIRE_VERIFIED_EMAIL=0`` allows the claim to
 be absent. Sirepo still rejects an explicit false or a non-boolean value.
-This setting is required when deriving an address from a username.
+This setting is required whenever ``SIREPO_AUTH_OIDC_EMAIL_DOMAIN`` is set.
 
 For example, to map ``samaccountname=jsmith`` to ``jsmith@example.org``::
 

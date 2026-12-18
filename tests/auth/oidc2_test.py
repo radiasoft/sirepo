@@ -325,7 +325,9 @@ def service(request, tmp_path_factory):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
-        assert "Traceback" not in pkio.read_text(pkunit.work_dir().join("server.log"))
+        server_log = pkio.read_text(pkunit.work_dir().join("server.log"))
+        assert "Traceback" not in server_log
+        assert "/auth-oidc-callback?" not in server_log
     finally:
         provider.shutdown()
         provider.server_close()

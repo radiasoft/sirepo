@@ -9,8 +9,10 @@ import pytest
 
 @pytest.fixture(scope="module")
 def _qcall():
+    from pykern import pkunit
     from sirepo import srunit
 
+    pkunit.empty_work_dir()
     with srunit.quest_start(
         cfg={
             "SIREPO_AUTH_METHODS": "oidc",
