@@ -518,14 +518,15 @@ def test_registration_expiry_and_browser_binding(service):
     p = service
     p.claims = {"email": "abandoned@example.com"}
     try:
-        with requests.Session() as session, requests.Session() as stranger:
-            _redirect(session.get(_authorize(p, session), allow_redirects=False))
-            _state(p, stranger)
+        with requests.Session() as session, requests.Session() as before_callback:
+            callback = _authorize(p, session)
+            before_callback.cookies.update(session.cookies)
+            _redirect(session.get(callback, allow_redirects=False))
             data = dict(
                 simulationType="myapp", displayName="Abandoned User", reason="Research"
             )
             assert (
-                stranger.post(
+                before_callback.post(
                     p.url + "/auth-oidc-complete-registration", json=data
                 ).json()["srException"]["routeName"]
                 == "loginFail"
@@ -672,6 +673,9 @@ def test_context_change_during_token_exchange(service, registered_user, change):
                 )
                 try:
                     assert p.token_started.wait(timeout=5)
+                    exchanges = p.exchanges
+                    _login_failure(session.get(callback, allow_redirects=False))
+                    assert p.exchanges == exchanges
                     if change == "logout":
                         _redirect(
                             session.get(p.url + "/auth-logout", allow_redirects=False)
@@ -813,9 +817,9 @@ def test_email_identity(service, registered_user):
             assert state.isLoggedIn is False
             with sqlite3.connect(str(pkunit.work_dir().join("db", "auth.db"))) as db:
                 assert db.execute(
-                    "SELECT email FROM auth_oidc_login_t WHERE email=?",
+                    "SELECT email, nonce, verifier FROM auth_oidc_login_t WHERE email=?",
                     ("new-address@example.com",),
-                ).fetchall() == [("new-address@example.com",)]
+                ).fetchall() == [("new-address@example.com", None, None)]
                 assert (
                     db.execute(
                         "SELECT uid FROM auth_email_user_t WHERE user_name=?",

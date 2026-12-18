@@ -306,8 +306,10 @@ def test_periodic_cleanup(qcall):
             state=state,
             email=email,
             expires=expires,
-            nonce="nonce",
-            verifier="verifier",
+            nonce=None if email else "nonce",
+            verifier=None if email else "verifier",
+            issuer="https://idp.example" if email else None,
+            subject="subject" if email else None,
             simulation_type="myapp",
         ).save()
     qcall.auth_db.commit()

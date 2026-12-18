@@ -48,15 +48,14 @@ CREATE TABLE zz_sentinel (
 );
 CREATE TABLE auth_oidc_login_t (
 	state VARCHAR(64) NOT NULL, 
-	nonce VARCHAR(64) NOT NULL, 
-	verifier VARCHAR(128) NOT NULL, 
+	nonce VARCHAR(64), 
+	verifier VARCHAR(128), 
 	simulation_type VARCHAR(100) NOT NULL, 
 	expires DATETIME NOT NULL, 
 	email VARCHAR(255), 
 	issuer VARCHAR(2048), 
 	subject VARCHAR(255), 
 	guest_uid VARCHAR(8), 
-	consumed BOOLEAN NOT NULL, 
 	PRIMARY KEY (state)
 );
 CREATE TABLE auth_oidc_user_t (

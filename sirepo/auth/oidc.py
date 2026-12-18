@@ -43,7 +43,6 @@ UserModel = "AuthEmailUser"
 this_module = pkinspect.this_module()
 
 _COOKIE_STATE = "oidc_state"
-_COOKIE_REGISTRATION = "oidc_registration"
 _LOGIN_LIFETIME = datetime.timedelta(minutes=10)
 _cfg = None
 _ASSERTION_LIFETIME_SECONDS = 300
@@ -55,7 +54,7 @@ class API(sirepo.quest.API):
         try:
             return await self._login_redirect(simulation_type)
         except sirepo.util.Forbidden:
-            _cancel_pending(self)
+            _finish_pending(self)
             self.auth.login_fail_redirect(this_module, "oauth-state")
 
     async def _login_redirect(self, simulation_type):
@@ -66,27 +65,22 @@ class API(sirepo.quest.API):
             self.auth.reset_state()
         async with _client() as client:
             metadata = await _metadata(client)
-            state = secrets.token_urlsafe(32)
-            nonce = secrets.token_urlsafe(32)
-            verifier = secrets.token_urlsafe(48)
+            _delete_expired(self)
+            _finish_pending(self)
+            pending = _new_pending(
+                self,
+                req.type,
+                guest_uid,
+                nonce=secrets.token_urlsafe(32),
+                verifier=secrets.token_urlsafe(48),
+            )
             url, _ = client.create_authorization_url(
                 metadata["authorization_endpoint"],
-                state=state,
-                nonce=nonce,
-                code_verifier=verifier,
+                state=pending.state,
+                nonce=pending.nonce,
+                code_verifier=pending.verifier,
                 response_mode="query",
             )
-        _delete_expired(self)
-        _cancel_pending(self)
-        self.auth_db.model("AuthOidcLogin").new(
-            state=state,
-            nonce=nonce,
-            verifier=verifier,
-            simulation_type=req.type,
-            expires=sirepo.srtime.utc_now() + _LOGIN_LIFETIME,
-            guest_uid=guest_uid,
-        ).save()
-        self.cookie.set_value(_COOKIE_STATE, state)
         return self.reply_redirect(url)
 
     @sirepo.quest.Spec("allow_visitor")
@@ -94,24 +88,16 @@ class API(sirepo.quest.API):
         try:
             return await self._callback()
         except sirepo.util.Forbidden:
-            if self.bucket_unchecked_get("oidc_claimed") and self.auth_db.model(
-                "AuthOidcLogin"
-            ).unchecked_search_by(
-                state=self.cookie.unchecked_get_value(_COOKIE_STATE) or ""
-            ):
-                _cancel_pending(self)
             self.auth.login_fail_redirect(this_module, "oauth-state")
 
     @sirepo.quest.Spec("require_cookie_sentinel", display_name="UserDisplayName")
     async def api_authOidcCompleteRegistration(self):
         req = self.parse_post()
-        pending = self.auth_db.model("AuthOidcLogin").unchecked_search_by(
-            state=self.cookie.unchecked_get_value(_COOKIE_REGISTRATION) or ""
-        )
+        pending = _pending(self)
         if not pending or not pending.is_pending_registration():
             self.auth.login_fail_redirect(this_module, "oauth-state")
         if not _same_context(self, pending.guest_uid):
-            _cancel_pending(self)
+            _finish_pending(self)
             self.auth.login_fail_redirect(this_module, "oauth-state")
         if pending.simulation_type != req.type:
             raise sirepo.util.BadRequest("OIDC registration application mismatch")
@@ -125,9 +111,8 @@ class API(sirepo.quest.API):
             subject=pending.subject,
             email=pending.email,
         )
-        if pending.query().filter_by(state=pending.state).delete() != 1:
+        if not _finish_pending(self):
             self.auth.login_fail_redirect(this_module, "oauth-state")
-        self.cookie.unchecked_remove(_COOKIE_REGISTRATION)
         # Another browser may have completed registration since the callback.
         try:
             user, binding = _identity_user(self, identity)
@@ -159,7 +144,7 @@ class API(sirepo.quest.API):
             state.encode("utf-8"), expected.encode("utf-8")
         ):
             raise sirepo.util.Forbidden("invalid OIDC login state")
-        pending = self.auth_db.model("AuthOidcLogin").unchecked_search_by(state=state)
+        pending = _pending(self)
         if (
             not pending
             or not pending.is_pending_authorization()
@@ -167,27 +152,36 @@ class API(sirepo.quest.API):
         ):
             raise sirepo.util.Forbidden("expired or consumed OIDC login state")
         login = pending.as_pkdict()
-        consumed = (
+        # Clear the one-time values before network I/O, retaining the row for logout.
+        claimed = (
             pending.query()
-            .filter_by(state=state, consumed=False)
-            .update(dict(consumed=True))
+            .filter_by(state=state, nonce=login.nonce)
+            .update(dict(nonce=None, verifier=None))
         )
-        # Claim before network I/O, but retain the row so logout can cancel it.
         self.auth_db.commit()
-        if consumed != 1:
+        if claimed != 1:
             raise sirepo.util.Forbidden("consumed OIDC login state")
-        self.bucket_set("oidc_claimed", True)
+        try:
+            claims = await self._exchange(params, login)
+        finally:
+            completed = _finish_pending(self)
+        if not completed:
+            raise sirepo.util.Forbidden("OIDC login was canceled")
+        if not _same_context(self, login.guest_uid):
+            raise sirepo.util.Forbidden("OIDC login context changed")
+        _registration_or_login(self, _validated_identity(claims), login.simulation_type)
+
+    async def _exchange(self, params, login):
         if params.get("error"):
             raise sirepo.util.Forbidden("OIDC authorization was denied")
         if not params.get("code"):
             raise sirepo.util.Forbidden("missing OIDC authorization code")
         if params.get("iss", _cfg.issuer) != _cfg.issuer:
             raise sirepo.util.Forbidden("invalid OIDC authorization issuer")
-        stage = "discovery"
-        try:
-            async with _client() as client:
-                metadata = await _metadata(client)
-                stage = "token exchange"
+        async with _client() as client:
+            metadata = await _metadata(client)
+            stage = "token exchange"
+            try:
                 token_request = dict(
                     grant_type="authorization_code",
                     code=params["code"],
@@ -227,24 +221,18 @@ class API(sirepo.quest.API):
                     },
                 )
                 claims.validate(leeway=30)
-        except (
-            OAuthError,
-            JoseError,
-            httpx.HTTPError,
-            ValueError,
-            KeyError,
-            TypeError,
-            sirepo.util.Forbidden,
-        ) as e:
-            pkdlog("OIDC {} failed: {}", stage, type(e).__name__)
-            raise sirepo.util.Forbidden("OIDC authentication failed") from None
-        pending = self.auth_db.model("AuthOidcLogin")
-        if pending.query().filter_by(state=state).delete() != 1:
-            raise sirepo.util.Forbidden("OIDC login was canceled")
-        if not _same_context(self, login.guest_uid):
-            raise sirepo.util.Forbidden("OIDC login context changed")
-        self.cookie.unchecked_remove(_COOKIE_STATE)
-        _registration_or_login(self, _validated_identity(claims), login.simulation_type)
+                return claims
+            except (
+                OAuthError,
+                JoseError,
+                httpx.HTTPError,
+                ValueError,
+                KeyError,
+                TypeError,
+                sirepo.util.Forbidden,
+            ) as e:
+                pkdlog("OIDC {} failed: {}", stage, type(e).__name__)
+                raise sirepo.util.Forbidden("OIDC authentication failed") from None
 
 
 def init_apis(*args, **kwargs):
@@ -322,27 +310,46 @@ def init_apis(*args, **kwargs):
     )
 
 
-def _cancel_pending(qcall):
-    for key in (_COOKIE_STATE, _COOKIE_REGISTRATION):
-        if state := qcall.cookie.unchecked_get_value(key):
-            qcall.auth_db.model("AuthOidcLogin").query().filter_by(state=state).delete()
-            qcall.cookie.unchecked_remove(key)
+def _new_pending(qcall, sim_type, guest_uid, **fields):
+    pending = qcall.auth_db.model(
+        "AuthOidcLogin",
+        state=secrets.token_urlsafe(32),
+        simulation_type=sim_type,
+        expires=sirepo.srtime.utc_now() + _LOGIN_LIFETIME,
+        guest_uid=guest_uid,
+        **fields,
+    )
+    pending.save()
+    qcall.cookie.set_value(_COOKIE_STATE, pending.state)
+    return pending
+
+
+def _pending(qcall):
+    if state := qcall.cookie.unchecked_get_value(_COOKIE_STATE):
+        return qcall.auth_db.model("AuthOidcLogin").unchecked_search_by(state=state)
+    return None
+
+
+def _finish_pending(qcall):
+    state = qcall.cookie.unchecked_get_value(_COOKIE_STATE)
+    if not state:
+        return False
+    # A canceled callback must not overwrite a newer browser cookie.
+    if not qcall.auth_db.model("AuthOidcLogin").query().filter_by(state=state).delete():
+        return False
+    qcall.cookie.unchecked_remove(_COOKIE_STATE)
+    return True
 
 
 def _event_auth_logout(qcall, kwargs):
-    _cancel_pending(qcall)
+    _finish_pending(qcall)
 
 
 def _event_end_api_call(qcall, kwargs):
-    for key in (_COOKIE_STATE, _COOKIE_REGISTRATION):
-        if state := qcall.cookie.unchecked_get_value(key):
-            pending = qcall.auth_db.model("AuthOidcLogin").unchecked_search_by(
-                state=state
-            )
-            if pending and not _same_context(qcall, pending.guest_uid):
-                _cancel_pending(qcall)
-                qcall.cookie.save_to_reply(kwargs.resp)
-                return
+    pending = _pending(qcall)
+    if pending and not _same_context(qcall, pending.guest_uid):
+        _finish_pending(qcall)
+        qcall.cookie.save_to_reply(kwargs.resp)
 
 
 def _guest_context(qcall):
@@ -486,20 +493,7 @@ def _registration_or_login(qcall, identity, sim_type):
     user, binding = _identity_user(qcall, identity)
     if not qcall.auth.need_complete_registration(user):
         return _login(qcall, user, binding, sim_type)
-    state = secrets.token_urlsafe(32)
-    qcall.auth_db.model(
-        "AuthOidcLogin",
-        state=state,
-        nonce="",
-        verifier="",
-        email=identity.email,
-        issuer=identity.issuer,
-        subject=identity.subject,
-        simulation_type=sim_type,
-        expires=sirepo.srtime.utc_now() + _LOGIN_LIFETIME,
-        guest_uid=_guest_context(qcall),
-    ).save()
-    qcall.cookie.set_value(_COOKIE_REGISTRATION, state)
+    _new_pending(qcall, sim_type, _guest_context(qcall), **identity)
     raise sirepo.util.Redirect(sirepo.uri.local_route(sim_type, "oidcRegistration"))
 
 
