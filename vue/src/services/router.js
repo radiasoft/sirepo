@@ -22,6 +22,7 @@ const routeComponents = {
     moderationPending: VRouteMessage,
     moderationRequest: VModerationRequest,
     notFound: VRouteMessage,
+    oidcRegistration: VCompleteRegistration,
     planRequired: VRouteMessage,
     simulations: VSimOrganizer,
 };

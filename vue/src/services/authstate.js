@@ -9,8 +9,12 @@ class AuthState {
         Object.assign(this, authState);
     }
 
-    checkNeedCompleteRegistration() {
-        if (this.isLoggedIn && ! this.needCompleteRegistration) {
+    checkNeedCompleteRegistration(isOidc) {
+        if (
+            this.isLoggedIn
+            && ! this.needCompleteRegistration
+            && (! isOidc || ! this.isGuestUser)
+        ) {
             uri.redirectAppRoot();
             return false;
         }
@@ -26,7 +30,7 @@ class AuthState {
     }
 
     getAuthMethod() {
-        if (! this.visibleMethods.length === 1) {
+        if (this.visibleMethods.length !== 1) {
             throw new Error(
                 `authState.visibleMethods must contain only one login method: ${this.visibleMethods}`,
             );

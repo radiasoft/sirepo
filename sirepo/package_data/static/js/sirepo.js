@@ -4717,7 +4717,10 @@ SIREPO.app.controller('LoginConfirmController', function (authState, requestSend
             requestSender.localRedirect('login');
             return;
         }
-        if (! oidc && ! SIREPO.authState.needCompleteRegistration) {
+        if (
+            (! oidc && ! SIREPO.authState.needCompleteRegistration)
+            || (oidc && SIREPO.authState.isLoggedIn && ! SIREPO.authState.isGuestUser && ! SIREPO.authState.needCompleteRegistration)
+        ) {
             requestSender.localRedirect(SIREPO.APP_SCHEMA.appDefaults.route);
             return;
         }
@@ -4726,7 +4729,14 @@ SIREPO.app.controller('LoginConfirmController', function (authState, requestSend
                 oidc ? 'authOidcCompleteRegistration' : 'authCompleteRegistration',
                 function (data) {
                     if (data.state === 'ok' && oidc && authState.isModerated) {
-                        $('#sr-complete-registration-done').modal('show');
+                        if (data.authState) {
+                            $.extend(SIREPO.authState, data.authState);
+                        }
+                        const modal = $('#sr-complete-registration-done');
+                        modal.one('hidden.bs.modal', function() {
+                            requestSender.localRedirect(SIREPO.APP_SCHEMA.appDefaults.route);
+                        });
+                        modal.modal('show');
                         return;
                     }
                     authState.handleLogin(data, self);
@@ -4766,9 +4776,11 @@ SIREPO.app.controller('LoginConfirmController', function (authState, requestSend
     return;
 });
 
-SIREPO.app.controller('LoginFailController', function (requestSender, stringsService, uri, $route, $sce) {
+SIREPO.app.controller('LoginFailController', function (requestSender, stringsService, uri, $route) {
     var self = this;
-    var t = $sce.getTrustedHtml(stringsService.ucfirst(uri.currentRouteParam('method', '')));
+    var t = angular.element('<div>').text(
+        stringsService.ucfirst(uri.currentRouteParam('method', ''))
+    ).html();
     var r = uri.currentRouteParam('reason', '');
     var login_text = function(text) {
         return '<a href="' + requestSender.formatUrlLocal('login')
