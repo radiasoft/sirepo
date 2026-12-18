@@ -176,6 +176,55 @@ def test_email_domain(qcall):
             oidc._cfg_email_domain(domain)
 
 
+def test_client_key_validation(tmp_path):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+    from sirepo.auth import oidc
+    import datetime
+
+    def _key_and_certificate(bits):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-client")])
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.datetime.utcnow())
+            .not_valid_after(datetime.datetime.utcnow() + datetime.timedelta(days=1))
+            .sign(key, hashes.SHA256())
+        )
+        return key, cert
+
+    def _write(path, value):
+        path.write_bytes(value)
+        return str(path)
+
+    def _key_pem(key):
+        return key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+
+    def _cert_pem(cert):
+        return cert.public_bytes(serialization.Encoding.PEM)
+
+    small_key, small_cert = _key_and_certificate(2048)
+    key_4096, _ = _key_and_certificate(4096)
+    key_file = _write(tmp_path / "key.pem", _key_pem(small_key))
+    small_cert_file = _write(tmp_path / "small.crt", _cert_pem(small_cert))
+    with pytest.raises(AssertionError, match="at least 4096 bits"):
+        oidc._load_client_credentials(key_file, small_cert_file)
+
+    key_4096_file = _write(tmp_path / "large.key", _key_pem(key_4096))
+    with pytest.raises(AssertionError, match="does not match"):
+        oidc._load_client_credentials(key_4096_file, small_cert_file)
+
+
 @pytest.mark.parametrize(
     "changes,message",
     [
@@ -184,6 +233,59 @@ def test_email_domain(qcall):
         (
             dict(email_domain="example.org", require_verified_email=True),
             "email_domain requires require_verified_email=false",
+        ),
+        (
+            dict(
+                token_endpoint_auth_method="private_key_jwt",
+                client_secret="unexpected",
+                client_key_file="key.pem",
+                client_cert_file="cert.pem",
+            ),
+            "client_secret must be unset",
+        ),
+        (
+            dict(
+                token_endpoint_auth_method="private_key_jwt",
+                client_secret=None,
+                client_key_file=None,
+                client_cert_file=None,
+            ),
+            "client_key_file and client_cert_file are required",
+        ),
+        (
+            dict(
+                token_endpoint_auth_method="private_key_jwt",
+                client_secret=None,
+                client_key_file="key.pem",
+                client_cert_file=None,
+            ),
+            "client_key_file and client_cert_file are required",
+        ),
+        (
+            dict(
+                token_endpoint_auth_method="private_key_jwt",
+                client_secret=None,
+                client_key_file="/dev/null",
+                client_cert_file="/dev/null",
+            ),
+            "unreadable or invalid",
+        ),
+        (
+            dict(
+                token_endpoint_auth_method="client_secret_basic",
+                client_secret=None,
+            ),
+            "client_secret is required",
+        ),
+        (
+            dict(
+                token_endpoint_auth_method="private_key_jwt",
+                client_secret=None,
+                client_key_file="key.pem",
+                client_cert_file="cert.pem",
+                client_assertion_alg="RS256",
+            ),
+            "invalid OIDC client_assertion_alg",
         ),
     ],
 )
@@ -233,8 +335,6 @@ def test_periodic_cleanup(qcall):
         )
     for state in ("live-auth", "live-registration"):
         assert qcall.auth_db.model("AuthOidcLogin").unchecked_search_by(state=state)
-    assert oidc._CLEANUP_CRON._period == 60 * 60
-    assert oidc._CLEANUP_CRON._coro_func == oidc._cleanup
 
 
 @pytest.mark.parametrize(

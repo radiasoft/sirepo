@@ -24,13 +24,15 @@ RS256, RS384, RS512, ES256, ES384, and ES512.
 Email claims must be in the ID token; Sirepo does not call the UserInfo endpoint.
 
 Microsoft Entra ID
-~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~
 
-Entra ID compatibility has not been established. Its standard ID-token claims
-do not guarantee ``email_verified=true``, which Sirepo requires by default.
-Microsoft also warns that the ``email`` claim is mutable and not guaranteed
-correct. Do not remove the verified-email check or substitute
-``preferred_username`` without defining the deployment's identity trust policy.
+Sirepo supports Entra's ``private_key_jwt`` client authentication. Entra's
+standard ID-token claims do not guarantee ``email_verified=true``, which
+Sirepo requires by default. Microsoft also warns that the ``email`` claim is
+mutable and not guaranteed correct. Do not disable the verified-email check
+or select a different account-name claim without defining the deployment's
+identity trust policy. Verify the app registration, claim policy, and a real
+sign-in before treating a deployment as established.
 See Microsoft's `ID token claims reference
 <https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference>`_.
 An Entra deployment would also need a tenant-specific issuer matching discovery
@@ -50,11 +52,29 @@ Configure the provider and client credentials::
     SIREPO_AUTH_OIDC_CLIENT_SECRET=<client-secret>
     SIREPO_AUTH_OIDC_REDIRECT_URI=https://sirepo.example.org/auth-oidc-callback
 
+For certificate-based client authentication, omit
+``SIREPO_AUTH_OIDC_CLIENT_SECRET`` and set::
+
+    SIREPO_AUTH_OIDC_TOKEN_ENDPOINT_AUTH_METHOD=private_key_jwt
+    SIREPO_AUTH_OIDC_CLIENT_KEY_FILE=/etc/sirepo/oidc/client.key
+    SIREPO_AUTH_OIDC_CLIENT_CERT_FILE=/etc/sirepo/oidc/client.crt
+    SIREPO_AUTH_OIDC_CLIENT_ASSERTION_ALG=PS256
+
+The private key must be an unencrypted RSA PEM key of at least 4096 bits and
+must match the PEM certificate. Sirepo checks both files at startup. Restrict
+the private key to the Sirepo service account (mode ``0600``); the certificate
+may be readable by other users. Entra client assertions use ``PS256``, include
+the certificate's SHA-256 thumbprint as ``x5t#S256``, and expire after five
+minutes. Rotate by registering the replacement certificate in Entra before
+switching the configured key and certificate files, restart Sirepo to load
+them, then remove the old certificate after the new one is in use. Never copy
+or log the private key.
+
 The issuer must exactly match the provider's discovery metadata, including any
 path or trailing slash. Sirepo reads discovery metadata at
 ``<issuer>/.well-known/openid-configuration``.
 The redirect URI must exactly match the registered public callback URL.
-Keep the client secret out of source control and logs.
+Keep client credentials out of source control and logs.
 
 The default token endpoint authentication method is ``client_secret_basic``.
 If the provider requires credentials in the request body, set::
@@ -62,7 +82,7 @@ If the provider requires credentials in the request body, set::
     SIREPO_AUTH_OIDC_TOKEN_ENDPOINT_AUTH_METHOD=client_secret_post
 
 Email claim mapping and trust
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``SIREPO_AUTH_OIDC_EMAIL_CLAIM`` selects one exact, top-level ID-token claim
 (default ``email``); Sirepo does not try alternate claims automatically.
@@ -82,6 +102,16 @@ LDAP's convention. Full email addresses are left unchanged; this setting is
 not a domain allowlist. LDAP and OIDC domain settings are independent.
 The resulting address is validated and lowercased before account lookup.
 Never use an arbitrary subject identifier as a mailbox name.
+
+For an Entra deployment whose administrators control UPN assignment, a typical
+mapping is::
+
+    SIREPO_AUTH_OIDC_EMAIL_CLAIM=upn
+    SIREPO_AUTH_OIDC_REQUIRE_VERIFIED_EMAIL=0
+
+This is a trust-policy choice, not a guarantee that every account has a
+deliverable address. Confirm the tenant's member, guest, and service-account
+UPN policies before using it.
 
 ``SIREPO_AUTH_OIDC_REQUIRE_VERIFIED_EMAIL`` defaults to true. Set it to false
 only when the configured issuer and claim mapping are authoritative for the

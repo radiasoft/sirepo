@@ -7,17 +7,28 @@
 from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from authlib.oidc.core import CodeIDToken
+from authlib.oauth2.rfc7523 import PrivateKeyJWT
+from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from joserfc import jwt
 from joserfc.errors import JoseError
-from joserfc.jwk import KeySet
+from joserfc.jwk import KeySet, RSAKey
 from pykern import pkconfig, pkinspect
 from pykern.pkcollections import PKDict
 from pykern.pkdebug import pkdlog
+from pathlib import Path
+import base64
 import datetime
+import hashlib
 import hmac
 import httpx
 import pyisemail
 import secrets
+import time
+import urllib.parse
+import sirepo.auth
 import sirepo.feature_config
 import sirepo.cron
 import sirepo.events
@@ -25,10 +36,9 @@ import sirepo.quest
 import sirepo.srtime
 import sirepo.uri
 import sirepo.util
-import urllib.parse
 
 
-AUTH_METHOD = "oidc"
+AUTH_METHOD = sirepo.auth.METHOD_OIDC
 AUTH_METHOD_VISIBLE = True
 UserModel = "AuthEmailUser"
 this_module = pkinspect.this_module()
@@ -37,7 +47,9 @@ _COOKIE_STATE = "oidc_state"
 _COOKIE_REGISTRATION = "oidc_registration"
 _LOGIN_LIFETIME = datetime.timedelta(minutes=10)
 _cfg = None
-_CLEANUP_CRON = None
+_CLIENT_SIGNING_KEY = None
+_CLIENT_CERT_THUMBPRINT = None
+_ASSERTION_LIFETIME_SECONDS = 300
 
 
 class API(sirepo.quest.API):
@@ -168,11 +180,16 @@ class API(sirepo.quest.API):
             async with _client() as client:
                 metadata = await _metadata(client)
                 stage = "token exchange"
-                token = await client.fetch_token(
-                    metadata["token_endpoint"],
+                token_request = dict(
                     grant_type="authorization_code",
                     code=params["code"],
                     code_verifier=login.verifier,
+                )
+                if _cfg.token_endpoint_auth_method == "private_key_jwt":
+                    token_request["client_id"] = _cfg.client_id
+                token = await client.fetch_token(
+                    metadata["token_endpoint"],
+                    **token_request,
                 )
                 if not token.get("id_token"):
                     raise sirepo.util.Forbidden("missing OIDC ID token")
@@ -223,12 +240,15 @@ class API(sirepo.quest.API):
 
 
 def init_apis(*args, **kwargs):
-    global _cfg, _CLEANUP_CRON
+    global _cfg, _CLIENT_SIGNING_KEY, _CLIENT_CERT_THUMBPRINT
 
     _cfg = pkconfig.init(
         issuer=pkconfig.Required(_cfg_url, "Exact OIDC provider issuer URL"),
         client_id=pkconfig.Required(str, "OIDC client identifier"),
-        client_secret=pkconfig.Required(str, "OIDC confidential client secret"),
+        client_secret=(None, str, "OIDC confidential client secret"),
+        client_key_file=(None, str, "PEM private key for private_key_jwt"),
+        client_cert_file=(None, str, "PEM certificate for private_key_jwt"),
+        client_assertion_alg=("PS256", str, "OIDC client assertion signing algorithm"),
         email_claim=("email", str, "ID-token claim containing email or username"),
         email_domain=(
             None,
@@ -247,7 +267,7 @@ def init_apis(*args, **kwargs):
         token_endpoint_auth_method=(
             "client_secret_basic",
             str,
-            "Token authentication: client_secret_basic or client_secret_post",
+            "Token authentication: client_secret_basic, client_secret_post, or private_key_jwt",
         ),
     )
     if "openid" not in _cfg.scopes:
@@ -259,14 +279,36 @@ def init_apis(*args, **kwargs):
     if _cfg.token_endpoint_auth_method not in (
         "client_secret_basic",
         "client_secret_post",
+        "private_key_jwt",
     ):
         raise AssertionError("invalid OIDC token_endpoint_auth_method")
+    if _cfg.token_endpoint_auth_method == "private_key_jwt":
+        if _cfg.client_secret:
+            raise AssertionError("OIDC client_secret must be unset for private_key_jwt")
+        if not _cfg.client_key_file or not _cfg.client_cert_file:
+            raise AssertionError(
+                "OIDC client_key_file and client_cert_file are required for private_key_jwt"
+            )
+        if _cfg.client_assertion_alg not in ("PS256", "PS384", "PS512"):
+            raise AssertionError("invalid OIDC client_assertion_alg")
+        _CLIENT_SIGNING_KEY, _CLIENT_CERT_THUMBPRINT = _load_client_credentials(
+            _cfg.client_key_file, _cfg.client_cert_file
+        )
+    else:
+        if not _cfg.client_secret:
+            raise AssertionError(
+                "OIDC client_secret is required for client secret auth"
+            )
+        if _cfg.client_key_file or _cfg.client_cert_file:
+            raise AssertionError(
+                "OIDC client key and certificate require private_key_jwt"
+            )
     if urllib.parse.urlsplit(_cfg.issuer).query:
         raise AssertionError("OIDC issuer must not have a query")
     u = urllib.parse.urlsplit(_cfg.redirect_uri)
     if u.path != "/auth-oidc-callback" or u.query:
         raise AssertionError("OIDC redirect_uri must end in /auth-oidc-callback")
-    _CLEANUP_CRON = sirepo.cron.CronTask(60 * 60, _cleanup, None)
+    sirepo.cron.CronTask(60 * 60, _cleanup, None)
     sirepo.events.register(
         PKDict(auth_logout=_event_auth_logout, end_api_call=_event_end_api_call)
     )
@@ -341,9 +383,10 @@ def _cfg_email_domain(value):
 
 
 def _client():
-    return AsyncOAuth2Client(
+    private_key = _cfg.token_endpoint_auth_method == "private_key_jwt"
+    client = AsyncOAuth2Client(
         _cfg.client_id,
-        _cfg.client_secret,
+        _CLIENT_SIGNING_KEY if private_key else _cfg.client_secret,
         token_endpoint_auth_method=_cfg.token_endpoint_auth_method,
         redirect_uri=_cfg.redirect_uri,
         scope=" ".join(_cfg.scopes),
@@ -351,6 +394,45 @@ def _client():
         timeout=10,
         follow_redirects=False,
     )
+    if private_key:
+        now = int(time.time())
+        client.register_client_auth_method(
+            PrivateKeyJWT(
+                claims=dict(iat=now, nbf=now, exp=now + _ASSERTION_LIFETIME_SECONDS),
+                headers={
+                    "typ": "JWT",
+                    "x5t#S256": _CLIENT_CERT_THUMBPRINT,
+                },
+                alg=_cfg.client_assertion_alg,
+            )
+        )
+    return client
+
+
+def _load_client_credentials(key_file, cert_file):
+    try:
+        key_pem = Path(key_file).read_bytes()
+        key = serialization.load_pem_private_key(key_pem, password=None)
+        cert = x509.load_pem_x509_certificate(Path(cert_file).read_bytes())
+    except (OSError, TypeError, ValueError, UnsupportedAlgorithm) as e:
+        raise AssertionError(
+            "OIDC client key or certificate is unreadable or invalid"
+        ) from e
+    if not isinstance(key, rsa.RSAPrivateKey) or key.key_size < 4096:
+        raise AssertionError("OIDC client key must be RSA with at least 4096 bits")
+    public_key = cert.public_key()
+    if not isinstance(public_key, rsa.RSAPublicKey):
+        raise AssertionError("OIDC client certificate must contain an RSA public key")
+    if key.public_key().public_numbers() != public_key.public_numbers():
+        raise AssertionError("OIDC client key does not match its certificate")
+    thumbprint = (
+        base64.urlsafe_b64encode(
+            hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).digest()
+        )
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    return RSAKey.import_key(key), thumbprint
 
 
 def _validated_email(claims):

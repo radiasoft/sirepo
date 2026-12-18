@@ -28,12 +28,20 @@ def http_timeout(monkeypatch):
         (True, "client_secret_basic", "RS256"),
         (False, "client_secret_post", "ES256"),
         (False, "client_secret_post", "RS256"),
+        (False, "private_key_jwt", "RS256"),
     ],
-    ids=["unmoderated", "moderated", "post-es256", "mapped-username"],
+    ids=[
+        "unmoderated",
+        "moderated",
+        "post-es256",
+        "mapped-username",
+        "private-key-jwt",
+    ],
 )
-def service(request):
+def service(request, tmp_path_factory):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from joserfc import jwk, jwt
+    from joserfc.jwk import RSAKey
     from pykern import pkio, pkunit
     from sirepo import const, srunit
     import base64
@@ -70,6 +78,38 @@ def service(request):
         token_release=threading.Event(),
         block_token=False,
     )
+    if token_auth == "private_key_jwt":
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+        import datetime
+
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "sirepo-test")])
+        p.client_certificate = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(private_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.datetime.utcnow())
+            .not_valid_after(datetime.datetime.utcnow() + datetime.timedelta(days=1))
+            .sign(private_key, hashes.SHA256())
+        )
+        directory = tmp_path_factory.mktemp("oidc")
+        key_file = directory / "client.key"
+        cert_file = directory / "client.crt"
+        key_file.write_bytes(
+            private_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        cert_file.write_bytes(
+            p.client_certificate.public_bytes(serialization.Encoding.PEM)
+        )
 
     class Provider(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -125,6 +165,37 @@ def service(request):
                     == "Basic " + base64.b64encode(b"sirepo-test:test-secret").decode()
                 )
                 assert "client_secret" not in args
+            elif token_auth == "private_key_jwt":
+                assert "Authorization" not in self.headers
+                assert "client_secret" not in args
+                assert args["client_id"] == "sirepo-test"
+                assert args["client_assertion_type"] == (
+                    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+                )
+                assertion = jwt.decode(
+                    args["client_assertion"],
+                    RSAKey.import_key(p.client_certificate.public_key()),
+                    algorithms=["PS256"],
+                )
+                claims = assertion.claims
+                assert assertion.header["typ"] == "JWT"
+                assert (
+                    assertion.header["x5t#S256"]
+                    == base64.urlsafe_b64encode(
+                        hashlib.sha256(
+                            p.client_certificate.public_bytes(
+                                serialization.Encoding.DER
+                            )
+                        ).digest()
+                    )
+                    .rstrip(b"=")
+                    .decode()
+                )
+                assert claims["iss"] == claims["sub"] == "sirepo-test"
+                assert claims["aud"] == p.issuer + "/token"
+                assert claims["jti"]
+                assert claims["nbf"] == claims["iat"]
+                assert 0 < claims["exp"] - claims["iat"] <= 300
             else:
                 assert "Authorization" not in self.headers
                 assert args["client_id"] == "sirepo-test"
@@ -201,7 +272,6 @@ def service(request):
         SIREPO_AUTH_METHODS="guest:oidc",
         SIREPO_AUTH_OIDC_ISSUER=p.issuer,
         SIREPO_AUTH_OIDC_CLIENT_ID="sirepo-test",
-        SIREPO_AUTH_OIDC_CLIENT_SECRET="test-secret",
         SIREPO_AUTH_OIDC_TOKEN_ENDPOINT_AUTH_METHOD=token_auth,
         SIREPO_AUTH_OIDC_EMAIL_CLAIM="directory_user" if mapped else "email",
         SIREPO_AUTH_OIDC_EMAIL_DOMAIN="example.com" if mapped else "",
@@ -219,6 +289,12 @@ def service(request):
         SIREPO_PKCLI_SERVICE_PORT=str(port),
         SIREPO_PKCLI_SERVICE_USE_RELOADER="0",
     )
+    if token_auth == "private_key_jwt":
+        env.pop("SIREPO_AUTH_OIDC_CLIENT_SECRET", None)
+        env.SIREPO_AUTH_OIDC_CLIENT_KEY_FILE = str(key_file)
+        env.SIREPO_AUTH_OIDC_CLIENT_CERT_FILE = str(cert_file)
+    else:
+        env.SIREPO_AUTH_OIDC_CLIENT_SECRET = "test-secret"
     srunit.http_client(env=env, sim_types="myapp", port=port)
     env.pop("PYKERN_PKUNIT_TEST_FILE", None)
     try:
