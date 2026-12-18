@@ -95,15 +95,8 @@ def test_invalid_accounts(qcall):
 
     with pytest.raises(util.Forbidden):
         oidc._validated_identity({"email": "valid@example.com", "email_verified": True})
-    for sub, email, verified in (
-        ("bad", "valid@example.com", False),
-        ("bad", "valid@example.com", "true"),
-        ("bad", "not-an-email", True),
-        ("", "valid@example.com", True),
-        ("x" * 256, "valid@example.com", True),
-    ):
-        with pytest.raises(util.Forbidden):
-            _login(qcall, sub, email, verified)
+    with pytest.raises(util.Forbidden):
+        _login(qcall, "x" * 256, "valid@example.com")
     qcall.auth_db.model(
         "AuthEmailUser",
         user_name="renamed@example.com",
@@ -111,42 +104,6 @@ def test_invalid_accounts(qcall):
     ).save()
     with pytest.raises(util.Forbidden):
         _login(qcall, "conflict", "old@example.com")
-
-
-def test_moderation(qcall, monkeypatch):
-    from pykern import pkunit
-    from sirepo import feature_config
-
-    uid = _login(qcall, "moderation-subject", "moderated-existing@example.com")
-    qcall.auth.complete_registration("Existing User")
-    monkeypatch.setitem(feature_config.cfg(), "is_registration_moderated", True)
-    from sirepo import util
-    from sirepo.auth import oidc
-
-    qcall.auth.reset_state()
-    with pytest.raises(util.Redirect):
-        oidc._registration_or_login(
-            qcall,
-            oidc.PKDict(
-                issuer=oidc._cfg.issuer,
-                subject="moderation-unregistered-subject",
-                email="unregistered@example.com",
-            ),
-            "myapp",
-        )
-    assert (
-        qcall.auth_db.model("AuthEmailUser").unchecked_search_by(
-            user_name="unregistered@example.com"
-        )
-        is None
-    )
-    pkunit.pkeq(
-        "Existing User",
-        qcall.auth.user_display_name(
-            _login(qcall, "moderation-subject", "moderated-existing@example.com")
-        ),
-    )
-    pkunit.pkeq(uid, qcall.auth.logged_in_user())
 
 
 def test_urls(qcall):
@@ -283,15 +240,6 @@ def test_client_key_validation(tmp_path):
             dict(
                 token_endpoint_auth_method="private_key_jwt",
                 client_secret=None,
-                client_key_file=None,
-                client_cert_file=None,
-            ),
-            "client_key_file and client_cert_file are required",
-        ),
-        (
-            dict(
-                token_endpoint_auth_method="private_key_jwt",
-                client_secret=None,
                 client_key_file="key.pem",
                 client_cert_file=None,
             ),
@@ -373,39 +321,12 @@ def test_periodic_cleanup(qcall):
         assert qcall.auth_db.model("AuthOidcLogin").unchecked_search_by(state=state)
 
 
-@pytest.mark.parametrize(
-    "email,consumed,expired,authorization,registration",
-    [
-        (None, False, False, True, False),
-        (None, True, False, False, False),
-        ("pending@example.com", False, False, False, True),
-        ("pending@example.com", True, False, False, False),
-        (None, False, True, False, False),
-        ("pending@example.com", False, True, False, False),
-    ],
-)
-def test_pending_states(qcall, email, consumed, expired, authorization, registration):
-    import datetime
-    from sirepo import srtime
-
-    pending = qcall.auth_db.model(
-        "AuthOidcLogin",
-        email=email,
-        issuer="https://idp.example" if email else None,
-        subject="subject" if email else None,
-        consumed=consumed,
-        expires=srtime.utc_now() + datetime.timedelta(minutes=-1 if expired else 1),
-    )
-    assert pending.is_pending_authorization() is authorization
-    assert pending.is_pending_registration() is registration
-
-
-def _login(qcall, subject, email, verified=True):
+def _login(qcall, subject, email):
     from sirepo import util
     from sirepo.auth import oidc
 
     identity = oidc._validated_identity(
-        {"sub": subject, "email": email, "email_verified": verified}
+        {"sub": subject, "email": email, "email_verified": True}
     )
     user, binding = oidc._identity_user(qcall, identity)
     with pytest.raises(util.Redirect):

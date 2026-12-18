@@ -21,23 +21,7 @@ def http_timeout(monkeypatch):
     monkeypatch.setattr(requests.sessions.Session, "request", request)
 
 
-@pytest.fixture(
-    scope="module",
-    params=[
-        (False, "client_secret_basic", "RS256"),
-        (True, "client_secret_basic", "RS256"),
-        (False, "client_secret_post", "ES256"),
-        (False, "client_secret_post", "RS256"),
-        (False, "private_key_jwt", "RS256"),
-    ],
-    ids=[
-        "unmoderated",
-        "moderated",
-        "post-es256",
-        "mapped-username",
-        "private-key-jwt",
-    ],
-)
+@pytest.fixture(scope="module")
 def service(request, tmp_path_factory):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from joserfc import jwk, jwt
@@ -55,12 +39,18 @@ def service(request, tmp_path_factory):
     import time
     import urllib.parse
 
-    moderated, token_auth, algorithm = request.param
-    mapped = token_auth == "client_secret_post" and algorithm == "RS256"
+    variant = getattr(request, "param", "default")
+    token_auth, algorithm = {
+        "default": ("client_secret_basic", "RS256"),
+        "moderated": ("client_secret_basic", "RS256"),
+        "post-es256": ("client_secret_post", "ES256"),
+        "mapped-username": ("client_secret_post", "RS256"),
+        "private-key-jwt": ("private_key_jwt", "RS256"),
+    }[variant]
+    mapped = variant == "mapped-username"
     key_args = ("EC", "P-256") if algorithm == "ES256" else ("RSA", 2048)
     p = PKDict(
-        moderated=moderated,
-        mapped=mapped,
+        moderated=variant == "moderated",
         key=jwk.generate_key(*key_args),
         other_key=jwk.generate_key(*key_args),
         codes={},
@@ -233,17 +223,9 @@ def service(request, tmp_path_factory):
             claims.update(p.claims)
             if mapped:
                 claims["directory_user"] = claims.pop("email").split("@")[0]
-                if "email_verified" not in p.claims:
-                    claims.pop("email_verified")
+                claims.pop("email_verified")
             if p.missing_claim:
-                claims.pop(
-                    (
-                        "directory_user"
-                        if mapped and p.missing_claim == "email"
-                        else p.missing_claim
-                    ),
-                    None,
-                )
+                claims.pop(p.missing_claim)
             token = dict(access_token="test-access-token", token_type="Bearer")
             if not p.omit_id_token:
                 token["id_token"] = jwt.encode(
@@ -337,10 +319,8 @@ def service(request, tmp_path_factory):
 
 
 @pytest.fixture
-def registered_user(service, http_timeout):
-    from pykern import pkunit
+def registered_user(service):
     import requests
-    import sqlite3
 
     with requests.Session() as session:
         route = _redirect(
@@ -359,15 +339,15 @@ def registered_user(service, http_timeout):
         assert state.isLoggedIn is True
         assert state.method == "oidc"
         assert state.userName == "oidc@example.com"
-        if service.moderated:
-            with sqlite3.connect(str(pkunit.work_dir().join("db", "auth.db"))) as db:
-                db.execute(
-                    "INSERT OR IGNORE INTO user_role_t (uid, role) VALUES (?, 'sim_type_myapp')",
-                    (state.uid,),
-                )
     return state.uid
 
 
+@pytest.mark.parametrize(
+    "service",
+    ["default", "moderated", "post-es256", "mapped-username", "private-key-jwt"],
+    indirect=True,
+    scope="module",
+)
 def test_login_registration_and_cookie_recovery(service, monkeypatch):
     from pykern import pkunit
     import requests
@@ -456,9 +436,7 @@ def test_login_registration_and_cookie_recovery(service, monkeypatch):
 
 @pytest.mark.parametrize("existing", [True, False], ids=["existing-user", "new-user"])
 def test_guest_simulations(service, registered_user, existing):
-    from pykern import pkunit
     import requests
-    import sqlite3
 
     p = service
     with requests.Session() as session:
@@ -494,14 +472,6 @@ def test_guest_simulations(service, registered_user, existing):
                         reason="Guest migration test",
                     ),
                 ).raise_for_status()
-                if p.moderated:
-                    with sqlite3.connect(
-                        str(pkunit.work_dir().join("db", "auth.db"))
-                    ) as db:
-                        db.execute(
-                            "INSERT OR IGNORE INTO user_role_t (uid, role) VALUES (?, 'sim_type_myapp')",
-                            (_state(p, session).uid,),
-                        )
             r = session.post(
                 p.url + "/simulation-list", json=dict(simulationType="myapp")
             )
@@ -584,14 +554,13 @@ def test_registration_expiry_and_browser_binding(service):
         p.claims = {}
 
 
+@pytest.mark.parametrize("service", ["moderated"], indirect=True, scope="module")
 def test_moderation_request_and_approval(service, registered_user):
     from pykern import pkunit
     import requests
     import sqlite3
 
     p = service
-    if not p.moderated:
-        pytest.skip("approval only applies to moderated deployments")
     role = "sim_type_myapp"
     with requests.Session() as applicant, requests.Session() as moderator:
         _redirect(applicant.get(_authorize(p, applicant), allow_redirects=False))
@@ -995,9 +964,13 @@ def test_discovery_issuer(service):
         ("malformed_discovery", "discovery"),
         ("malformed_endpoint", "discovery"),
         ("malformed_jwks", "signing-key retrieval"),
+        ("omit_id_token", "token exchange"),
+        ("token_error", "token exchange"),
+        ("jwks_error", "signing-key retrieval"),
+        ("wrong_key", "ID-token validation"),
     ],
 )
-def test_malformed_provider_response(service, monkeypatch, error, stage):
+def test_provider_failure(service, monkeypatch, error, stage):
     from pykern import pkio, pkunit
     import requests
 
@@ -1009,33 +982,7 @@ def test_malformed_provider_response(service, monkeypatch, error, stage):
         _login_failure(session.get(callback, allow_redirects=False))
         assert _state(service, session).isLoggedIn is False
         assert f"OIDC {stage} failed" in pkio.read_text(log)[offset:]
-
-
-@pytest.mark.parametrize(
-    "error,stage",
-    [
-        ("omit_id_token", "token exchange"),
-        ("token_error", "token exchange"),
-        ("jwks_error", "signing-key retrieval"),
-        ("wrong_key", "ID-token validation"),
-    ],
-)
-def test_token_failure(service, error, stage):
-    from pykern import pkio, pkunit
-    import requests
-
-    service[error] = True
-    log = pkunit.work_dir().join("server.log")
-    offset = len(pkio.read_text(log))
-    try:
-        with requests.Session() as session:
-            callback = _authorize(service, session)
-            _login_failure(session.get(callback, allow_redirects=False))
-            assert _state(service, session).isLoggedIn is False
-            assert f"OIDC {stage} failed" in pkio.read_text(log)[offset:]
-            _login_failure(session.get(callback, allow_redirects=False))
-    finally:
-        service[error] = False
+        _login_failure(session.get(callback, allow_redirects=False))
 
 
 @pytest.mark.parametrize(
@@ -1045,8 +992,6 @@ def test_missing_claim(service, monkeypatch, claim):
     from pykern import pkio, pkunit
     import requests
 
-    if service.mapped and claim == "email_verified":
-        pytest.skip("mapped deployment explicitly trusts absent verification")
     monkeypatch.setitem(service, "missing_claim", claim)
     log = pkunit.work_dir().join("server.log")
     offset = len(pkio.read_text(log))
