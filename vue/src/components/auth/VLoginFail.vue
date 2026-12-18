@@ -25,9 +25,6 @@
      if (reason === 'email-token') {
          return 'You clicked on an expired link.';
      }
-     if (reason === 'oauth-state') {
-         return `Something went wrong with ${method}.`;
-     }
      return 'Unexpected error.';
  }
 </script>

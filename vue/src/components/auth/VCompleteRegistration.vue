@@ -52,13 +52,11 @@
  const responseSubmitted = ref(null);
  const route = useRoute();
 
- const isOidc = route.name === 'oidcRegistration';
-
  const canSubmit = () => {
-     if (! ui_ctx.fields.fullName.val || ! ui_ctx.fields.fullName.val.trim()) {
+     if (! ui_ctx.fields.fullName.val) {
          return false;
      }
-     if (authState.isModerated && (! ui_ctx.fields.reason.val || ! ui_ctx.fields.reason.val.trim())) {
+     if (authState.isModerated && ! ui_ctx.fields.reason.val) {
          return false;
      }
      return true;
@@ -77,11 +75,9 @@
 
  const submitForm = async () => {
      const r = await requestSender.sendRequest(
-         isOidc
-             ? 'authOidcCompleteRegistration'
-             : (route.params.token
-                 ? 'authEmailAuthorized'
-                 : 'authCompleteRegistration'),
+         route.params.token
+             ? 'authEmailAuthorized'
+             : 'authCompleteRegistration',
          {
              displayName: ui_ctx.fields.fullName.val,
              reason: ui_ctx.fields.reason.val,
@@ -89,9 +85,6 @@
          },
      );
      if (r.state === 'ok' && showRegistration.value && authState.isModerated) {
-         if (r.authState) {
-             authState.init(r.authState);
-         }
          responseSubmitted.value.showModal();
          return;
      }
@@ -107,9 +100,8 @@
      ui_ctx.fields.reason.visible = authState.isModerated;
  });
 
- if (authState.checkNeedCompleteRegistration(isOidc)) {
-     showRegistration.value = isOidc
-         || parseInt(route.params.needCompleteRegistration)
+ if (authState.checkNeedCompleteRegistration()) {
+     showRegistration.value = parseInt(route.params.needCompleteRegistration)
          || authState.needCompleteRegistration;
  }
 </script>
