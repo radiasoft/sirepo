@@ -10,7 +10,7 @@ from authlib.oidc.core import CodeIDToken
 from authlib.oauth2.rfc7523 import PrivateKeyJWT
 from cryptography import x509
 from cryptography.exceptions import UnsupportedAlgorithm
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from joserfc import jwt
 from joserfc.errors import JoseError
@@ -21,7 +21,6 @@ from pykern.pkdebug import pkdlog
 from pathlib import Path
 import base64
 import datetime
-import hashlib
 import hmac
 import httpx
 import pyisemail
@@ -47,8 +46,6 @@ _COOKIE_STATE = "oidc_state"
 _COOKIE_REGISTRATION = "oidc_registration"
 _LOGIN_LIFETIME = datetime.timedelta(minutes=10)
 _cfg = None
-_CLIENT_SIGNING_KEY = None
-_CLIENT_CERT_THUMBPRINT = None
 _ASSERTION_LIFETIME_SECONDS = 300
 
 
@@ -251,7 +248,7 @@ class API(sirepo.quest.API):
 
 
 def init_apis(*args, **kwargs):
-    global _cfg, _CLIENT_SIGNING_KEY, _CLIENT_CERT_THUMBPRINT
+    global _cfg
 
     _cfg = pkconfig.init(
         issuer=pkconfig.Required(_cfg_url, "Exact OIDC provider issuer URL"),
@@ -302,7 +299,7 @@ def init_apis(*args, **kwargs):
             )
         if _cfg.client_assertion_alg not in ("PS256", "PS384", "PS512"):
             raise AssertionError("invalid OIDC client_assertion_alg")
-        _CLIENT_SIGNING_KEY, _CLIENT_CERT_THUMBPRINT = _load_client_credentials(
+        _cfg.client_signing_key, _cfg.client_cert_thumbprint = _load_client_credentials(
             _cfg.client_key_file, _cfg.client_cert_file
         )
     else:
@@ -399,7 +396,7 @@ def _client():
     private_key = _cfg.token_endpoint_auth_method == "private_key_jwt"
     client = AsyncOAuth2Client(
         _cfg.client_id,
-        _CLIENT_SIGNING_KEY if private_key else _cfg.client_secret,
+        _cfg.client_signing_key if private_key else _cfg.client_secret,
         token_endpoint_auth_method=_cfg.token_endpoint_auth_method,
         redirect_uri=_cfg.redirect_uri,
         scope=" ".join(_cfg.scopes),
@@ -414,7 +411,7 @@ def _client():
                 claims=dict(iat=now, nbf=now, exp=now + _ASSERTION_LIFETIME_SECONDS),
                 headers={
                     "typ": "JWT",
-                    "x5t#S256": _CLIENT_CERT_THUMBPRINT,
+                    "x5t#S256": _cfg.client_cert_thumbprint,
                 },
                 alg=_cfg.client_assertion_alg,
             )
@@ -439,9 +436,7 @@ def _load_client_credentials(key_file, cert_file):
     if key.public_key().public_numbers() != public_key.public_numbers():
         raise AssertionError("OIDC client key does not match its certificate")
     thumbprint = (
-        base64.urlsafe_b64encode(
-            hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).digest()
-        )
+        base64.urlsafe_b64encode(cert.fingerprint(hashes.SHA256()))
         .rstrip(b"=")
         .decode("ascii")
     )
