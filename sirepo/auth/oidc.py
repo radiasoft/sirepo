@@ -165,6 +165,9 @@ class API(sirepo.quest.API):
             claims = await self._exchange(params, login)
         finally:
             completed = _finish_pending(self)
+            # Commit the deletion even when the exchange fails, so a failed
+            # callback cannot leave a claimed row behind.
+            self.auth_db.commit()
         if not completed:
             raise sirepo.util.Forbidden("OIDC login was canceled")
         if not _same_context(self, login.guest_uid):
@@ -193,8 +196,10 @@ class API(sirepo.quest.API):
                     metadata["token_endpoint"],
                     **token_request,
                 )
-                if not token.get("id_token"):
-                    raise sirepo.util.Forbidden("missing OIDC ID token")
+                if not isinstance(token, dict):
+                    raise sirepo.util.Forbidden("invalid OIDC token response")
+                if not isinstance(token.get("id_token"), str) or not token["id_token"]:
+                    raise sirepo.util.Forbidden("missing or invalid OIDC ID token")
                 stage = "signing-key retrieval"
                 response = await client.request(
                     "GET", metadata["jwks_uri"], withhold_token=True
@@ -431,13 +436,13 @@ def _load_client_credentials(key_file, cert_file):
         key_pem = Path(key_file).read_bytes()
         key = serialization.load_pem_private_key(key_pem, password=None)
         cert = x509.load_pem_x509_certificate(Path(cert_file).read_bytes())
+        public_key = cert.public_key()
     except (OSError, TypeError, ValueError, UnsupportedAlgorithm) as e:
         raise AssertionError(
             "OIDC client key or certificate is unreadable or invalid"
         ) from e
     if not isinstance(key, rsa.RSAPrivateKey) or key.key_size < 4096:
         raise AssertionError("OIDC client key must be RSA with at least 4096 bits")
-    public_key = cert.public_key()
     if not isinstance(public_key, rsa.RSAPublicKey):
         raise AssertionError("OIDC client certificate must contain an RSA public key")
     if key.public_key().public_numbers() != public_key.public_numbers():

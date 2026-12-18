@@ -71,6 +71,29 @@ def test_subject_email_conflict(qcall):
     assert original != other
 
 
+def test_missing_email_preserves_binding(qcall):
+    from sirepo import util
+
+    uid = _login(qcall, "missing-user-subject", "missing-user@example.com")
+    qcall.auth_db.model("AuthEmailUser").unchecked_search_by(uid=uid).delete()
+    qcall.auth_db.commit()
+    with pytest.raises(util.Forbidden):
+        _login(qcall, "missing-user-subject", "missing-user@example.com")
+    assert (
+        qcall.auth_db.model("AuthOidcUser").search_by(uid=uid).subject
+        == "missing-user-subject"
+    )
+
+
+def test_missing_user_dir_removes_binding(qcall):
+    from sirepo import srdb
+
+    uid = _login(qcall, "deleted-subject", "deleted@example.com")
+    qcall.auth.user_dir_not_found(srdb.root().join("user", uid), uid)
+    assert qcall.auth_db.model("AuthOidcUser").unchecked_search_by(uid=uid) is None
+    assert _login(qcall, "deleted-subject", "deleted@example.com") != uid
+
+
 def test_link_existing_and_pending(qcall):
     from pykern import pkunit
     from sirepo import util

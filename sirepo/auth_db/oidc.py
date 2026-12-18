@@ -24,7 +24,10 @@ class AuthOidcLogin(sirepo.auth_db.UserDbBase):
     guest_uid = sqlalchemy.Column(sirepo.auth_db.STRING_ID)
 
     def is_pending_authorization(self):
-        return bool(self.nonce and self.verifier) and self._is_current()
+        return (
+            bool(self.nonce and self.verifier and not self.email)
+            and self._is_current()
+        )
 
     def is_pending_registration(self):
         return bool(self.email and self.issuer and self.subject) and self._is_current()

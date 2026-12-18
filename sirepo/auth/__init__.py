@@ -766,9 +766,9 @@ class _Auth(sirepo.quest.Attr):
             u = self._method_user_model(m, uid)
             if u:
                 u.delete()
-        u = self.qcall.auth_db.model("UserRegistration").unchecked_search_by(uid=uid)
-        if u:
-            u.delete()
+        for name in ("AuthOidcUser", "UserRegistration"):
+            if u := self.qcall.auth_db.model(name).unchecked_search_by(uid=uid):
+                u.delete()
         self.reset_state()
         self.qcall.auth_db.commit()
         pkdlog("user_dir={} uid={}", user_dir, uid)

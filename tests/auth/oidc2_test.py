@@ -56,6 +56,7 @@ def service(request, tmp_path_factory):
         codes={},
         claims={},
         omit_id_token=False,
+        malformed_token=False,
         token_error=False,
         wrong_key=False,
         jwks_error=False,
@@ -210,6 +211,8 @@ def service(request, tmp_path_factory):
                 assert p.token_release.wait(timeout=10)
             if p.token_error:
                 return self._json(dict(error="invalid_grant"), status=400)
+            if p.malformed_token:
+                return self._json([])
             claims = dict(
                 iss=p.issuer,
                 sub=p.claims.get("sub", p.claims.get("email", "oidc@example.com")),
@@ -969,6 +972,7 @@ def test_discovery_issuer(service):
         ("malformed_endpoint", "discovery"),
         ("malformed_jwks", "signing-key retrieval"),
         ("omit_id_token", "token exchange"),
+        ("malformed_token", "token exchange"),
         ("token_error", "token exchange"),
         ("jwks_error", "signing-key retrieval"),
         ("wrong_key", "ID-token validation"),

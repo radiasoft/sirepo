@@ -58,7 +58,8 @@ For certificate-based client authentication, omit
 
 Register the public certificate with the provider. Sirepo loads both PEM
 files at startup and checks that the certificate matches the unencrypted
-RSA private key (at least 4096 bits). Restart Sirepo after replacing the files.
+RSA private key (at least 4096 bits). Restrict the private key file to the
+Sirepo service account (mode ``0600``). Restart Sirepo after replacing the files.
 
 Client assertions include the certificate's SHA-256 thumbprint
 (``x5t#S256``) and expire after five minutes. Supported signing algorithms
