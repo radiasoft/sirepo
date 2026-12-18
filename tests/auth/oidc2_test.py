@@ -72,6 +72,7 @@ def service(request, tmp_path_factory):
         missing_claim=None,
         discovery_issuer=None,
         malformed_discovery=False,
+        malformed_endpoint=False,
         malformed_jwks=False,
         exchanges=0,
         token_started=threading.Event(),
@@ -121,7 +122,9 @@ def service(request, tmp_path_factory):
                     dict(
                         issuer=p.discovery_issuer or p.issuer,
                         authorization_endpoint=p.issuer + "/authorize",
-                        token_endpoint=p.issuer + "/token",
+                        token_endpoint=(
+                            42 if p.malformed_endpoint else p.issuer + "/token"
+                        ),
                         jwks_uri=p.issuer + "/jwks",
                     )
                 )
@@ -219,7 +222,7 @@ def service(request, tmp_path_factory):
                 return self._json(dict(error="invalid_grant"), status=400)
             claims = dict(
                 iss=p.issuer,
-                sub="provider-subject",
+                sub=p.claims.get("sub", p.claims.get("email", "oidc@example.com")),
                 aud="sirepo-test",
                 iat=int(time.time()),
                 exp=int(time.time()) + 300,
@@ -508,6 +511,35 @@ def test_guest_simulations(service, registered_user, existing):
             p.claims = {}
 
 
+def test_stale_registration(service, monkeypatch):
+    import requests
+
+    p = service
+    monkeypatch.setitem(p, "claims", {"sub": "stable", "email": "first@example.com"})
+    url = p.url + "/auth-oidc-complete-registration"
+    with requests.Session() as first, requests.Session() as second:
+        for session in (first, second):
+            assert (
+                _redirect(session.get(_authorize(p, session), allow_redirects=False))
+                == "/myapp#/oidc-registration"
+            )
+        data = dict(simulationType="myapp", displayName="First User", reason="Research")
+        first.post(url, json=data).raise_for_status()
+        uid = _state(p, first).uid
+        data["displayName"] = "Stale Name"
+        assert (
+            second.post(url, json=data).json()["srException"]["routeName"]
+            == "loginFail"
+        )
+        assert not _state(p, second).isLoggedIn
+        p.claims["email"] = "changed@example.com"
+        _redirect(second.get(_authorize(p, second), allow_redirects=False))
+        state = _state(p, second)
+        assert state.uid == uid
+        assert state.displayName == "First User"
+        assert state.userName == "first@example.com"
+
+
 def test_registration_expiry_and_browser_binding(service):
     from pykern import pkunit
     import requests
@@ -791,9 +823,18 @@ def test_email_identity(service, registered_user):
         try:
             p.claims = {"sub": "different-subject", "email": "OIDC@example.com"}
             session.cookies.clear()
-            _redirect(session.get(_authorize(p, session), allow_redirects=False))
-            assert _state(p, session).uid == uid
-            p.claims = {"email": "new-address@example.com"}
+            _login_failure(session.get(_authorize(p, session), allow_redirects=False))
+            assert _state(p, session).isLoggedIn is False
+            p.claims = {"sub": "oidc@example.com", "email": "changed@example.com"}
+            session.cookies.clear()
+            assert (
+                _redirect(session.get(_authorize(p, session), allow_redirects=False))
+                == "/myapp#/simulations"
+            )
+            state = _state(p, session)
+            assert state.uid == uid
+            assert state.userName == "oidc@example.com"
+            p.claims = {"sub": "new-subject", "email": "new-address@example.com"}
             session.cookies.clear()
             assert (
                 _redirect(session.get(_authorize(p, session), allow_redirects=False))
@@ -952,6 +993,7 @@ def test_discovery_issuer(service):
     "error,stage",
     [
         ("malformed_discovery", "discovery"),
+        ("malformed_endpoint", "discovery"),
         ("malformed_jwks", "signing-key retrieval"),
     ],
 )
@@ -1000,14 +1042,22 @@ def test_token_failure(service, error, stage):
     "claim", ["iss", "aud", "exp", "iat", "sub", "nonce", "email", "email_verified"]
 )
 def test_missing_claim(service, monkeypatch, claim):
+    from pykern import pkio, pkunit
     import requests
 
     if service.mapped and claim == "email_verified":
         pytest.skip("mapped deployment explicitly trusts absent verification")
     monkeypatch.setitem(service, "missing_claim", claim)
+    log = pkunit.work_dir().join("server.log")
+    offset = len(pkio.read_text(log))
     with requests.Session() as session:
         _login_failure(session.get(_authorize(service, session), allow_redirects=False))
         assert _state(service, session).isLoggedIn is False
+    if claim == "email":
+        assert (
+            "OIDC identity validation failed: configured email claim is missing"
+            in pkio.read_text(log)[offset:]
+        )
 
 
 def _authorize(provider, session):

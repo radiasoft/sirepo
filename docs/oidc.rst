@@ -135,12 +135,14 @@ session cookies.
 Accounts and access
 -------------------
 
-At each login, Sirepo selects the account by the configured, trusted email
-address, matched case-insensitively, as with email and LDAP login. If there is no
-matching registered account, Sirepo holds the trusted identity in a short-lived
-pending request and asks the user to enter a display name. The account and user
-directory are created only when the registration form is submitted, using the
-normal login and moderation path.
+At first OIDC login, Sirepo selects an account by the configured, trusted email
+address, matched case-insensitively, and binds the provider's ``(issuer, sub)``
+to that account. For later logins, the subject binding selects the account;
+the email claim is no longer used as its identifier. If the subject is not
+bound and there is no matching registered account, Sirepo holds the trusted
+identity in a short-lived pending request and asks the user to enter a display
+name. It creates the account and subject binding only when the registration
+form is submitted, using the normal login and moderation path.
 Existing guest accounts retain their user directory when converted to a new
 OIDC account.
 
@@ -149,11 +151,14 @@ Its account enrollment, email verification, and recovery policies
 are part of Sirepo's authentication trust boundary: a trusted email can grant
 access to an existing account and its simulations.
 
-Email addresses are the account identifiers; Sirepo does not store a separate
-mapping to the provider's subject identifier. An email change selects a different
-account at the next login, and reassigning an email address can give its new
-owner access to the existing account. Manage address changes and reassignment
-according to your organization's account policies.
+Sirepo retains its existing email/LDAP account name and does not automatically
+change it when the OIDC email claim changes. A previously bound subject can
+continue to sign in after an address change, provided the new address does not
+identify a different Sirepo account. Reassigning an address cannot transfer a
+bound OIDC identity: an unbound subject that presents the same address is
+refused while that account remains bound to another subject. Initial linking
+still trusts the configured address claim, so confirm its ownership and
+reassignment policy before enabling OIDC.
 
 To allow registration without requesting approval, set
 ``SIREPO_FEATURE_CONFIG_IS_REGISTRATION_MODERATED=0``. With registration
@@ -187,6 +192,8 @@ the Sirepo login page.
 Server logs distinguish discovery, token exchange, signing-key retrieval,
 ID-token validation, and identity/account resolution failures without logging
 tokens, authorization codes, credentials, or identity claim values.
+A missing configured email claim is identified explicitly in the server log;
+the browser still receives the normal generic login-failure page.
 
 Starting OIDC requires a logged-out or guest browser session. Log out explicitly
 before switching a registered account. Pending flows are bound to that original
@@ -208,7 +215,9 @@ callback even if cleanup has not run.
 Pending registrations expire ten minutes after identity verification and are
 bound to the browser's cookie. They are deleted when registration succeeds,
 when a new login replaces them, or by the same periodic cleanup. An expired
-registration must restart sign-in.
+registration must restart sign-in. If another browser finishes registration
+first, the stale form cannot overwrite the account. Sign in again to use
+the registered account.
 
 After login, normal Sirepo cookie sessions and permission checks apply to HTTP
 and WebSocket requests. Sirepo does not store access, refresh, or ID tokens

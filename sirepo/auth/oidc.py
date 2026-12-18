@@ -123,18 +123,29 @@ class API(sirepo.quest.API):
         if moderated and (not isinstance(reason, str) or not reason.strip()):
             raise sirepo.util.UserAlert("Reason for requesting access not provided")
         name = self.auth.parse_display_name(req.req_data.get("displayName"))
-        email = pending.email
+        identity = PKDict(
+            issuer=pending.issuer,
+            subject=pending.subject,
+            email=pending.email,
+        )
         if pending.query().filter_by(state=pending.state).delete() != 1:
             self.auth.login_fail_redirect(this_module, "oauth-state")
         self.cookie.unchecked_remove(_COOKIE_REGISTRATION)
-        _login(
-            self,
-            _email_user(self, email),
-            req.type,
-            display_name=name,
-            moderation_reason=reason,
-            want_redirect=False,
-        )
+        # Another browser may have completed registration since the callback.
+        try:
+            user, binding = _identity_user(self, identity)
+            if not self.auth.need_complete_registration(user):
+                self.auth.login_fail_redirect(this_module, "oauth-state")
+            _login(
+                self,
+                user,
+                binding,
+                req.type,
+                display_name=name,
+                moderation_reason=reason,
+            )
+        except sirepo.util.Forbidden:
+            self.auth.login_fail_redirect(this_module, "oauth-state")
 
     async def _callback(self):
         _require_http_get(self)
@@ -236,7 +247,7 @@ class API(sirepo.quest.API):
         if not _same_context(self, login.guest_uid):
             raise sirepo.util.Forbidden("OIDC login context changed")
         self.cookie.unchecked_remove(_COOKIE_STATE)
-        _registration_or_login(self, _validated_email(claims), login.simulation_type)
+        _registration_or_login(self, _validated_identity(claims), login.simulation_type)
 
 
 def init_apis(*args, **kwargs):
@@ -338,17 +349,17 @@ def _event_end_api_call(qcall, kwargs):
 
 
 def _guest_context(qcall):
-    if qcall.auth.user_if_logged_in(qcall.auth.METHOD_GUEST):
-        return qcall.auth.logged_in_user()
+    if uid := qcall.auth.user_if_logged_in(qcall.auth.METHOD_GUEST):
+        return uid
     if qcall.auth.is_logged_in():
         raise sirepo.util.Forbidden("Log out before starting OIDC login")
     return None
 
 
 def _same_context(qcall, guest_uid):
-    if qcall.auth.user_if_logged_in(qcall.auth.METHOD_GUEST):
-        return qcall.auth.logged_in_user() == guest_uid
-    return guest_uid is None and not qcall.auth.is_logged_in()
+    if guest_uid is None:
+        return not qcall.auth.is_logged_in()
+    return qcall.auth.user_if_logged_in(qcall.auth.METHOD_GUEST) == guest_uid
 
 
 async def _cleanup(_):
@@ -362,6 +373,8 @@ def _delete_expired(qcall):
 
 
 def _cfg_url(value):
+    if not isinstance(value, str):
+        raise AssertionError("OIDC URL must be a string")
     u = urllib.parse.urlsplit(value)
     if (
         u.scheme not in ("https", "http")
@@ -435,9 +448,12 @@ def _load_client_credentials(key_file, cert_file):
     return RSAKey.import_key(key), thumbprint
 
 
-def _validated_email(claims):
+def _validated_identity(claims):
     subject = claims.get("sub")
     email = claims.get(_cfg.email_claim)
+    if email is None:
+        pkdlog("OIDC identity validation failed: configured email claim is missing")
+        raise sirepo.util.Forbidden("OIDC email claim is missing")
     if isinstance(email, str) and "@" not in email and _cfg.email_domain:
         email += "@" + _cfg.email_domain
     verified = claims.get("email_verified")
@@ -457,10 +473,10 @@ def _validated_email(claims):
             "OIDC identity validation failed: subject, mapped email, or verification missing or invalid"
         )
         raise sirepo.util.Forbidden("OIDC identity does not satisfy email policy")
-    return email.lower()
+    return PKDict(issuer=_cfg.issuer, subject=subject, email=email.lower())
 
 
-def _email_user(qcall, email):
+def _existing_email_user(qcall, email):
     users = qcall.auth_db.model(UserModel)
     user = users.unchecked_search_by(user_name=email)
     if not user:
@@ -468,20 +484,22 @@ def _email_user(qcall, email):
         if user and user.user_name not in (None, email):
             pkdlog("OIDC account resolution failed: email conflicts with an account")
             raise sirepo.util.Forbidden("OIDC email conflicts with an account")
-    return user if user else users.new(unverified_email=email)
+    return user
 
 
-def _registration_or_login(qcall, email, sim_type):
-    user = _email_user(qcall, email)
+def _registration_or_login(qcall, identity, sim_type):
+    user, binding = _identity_user(qcall, identity)
     if not qcall.auth.need_complete_registration(user):
-        return _login(qcall, user, sim_type)
+        return _login(qcall, user, binding, sim_type)
     state = secrets.token_urlsafe(32)
     qcall.auth_db.model(
         "AuthOidcLogin",
         state=state,
         nonce="",
         verifier="",
-        email=email,
+        email=identity.email,
+        issuer=identity.issuer,
+        subject=identity.subject,
         simulation_type=sim_type,
         expires=sirepo.srtime.utc_now() + _LOGIN_LIFETIME,
         guest_uid=_guest_context(qcall),
@@ -490,13 +508,46 @@ def _registration_or_login(qcall, email, sim_type):
     raise sirepo.util.Redirect(sirepo.uri.local_route(sim_type, "oidcRegistration"))
 
 
+def _identity_user(qcall, identity):
+    """Resolve the account and its existing or unsaved subject binding."""
+    if identity.issuer != _cfg.issuer:
+        raise sirepo.util.Forbidden("OIDC provider changed during registration")
+    email_user = _existing_email_user(qcall, identity.email)
+    bindings = qcall.auth_db.model("AuthOidcUser")
+    key = dict(issuer=identity.issuer, subject=identity.subject)
+    binding = bindings.unchecked_search_by(**key)
+    if not binding:
+        if (
+            email_user
+            and email_user.uid
+            and bindings.unchecked_search_by(uid=email_user.uid)
+        ):
+            pkdlog("OIDC account is already bound to another subject")
+            raise sirepo.util.Forbidden(
+                "OIDC account is already bound to another identity"
+            )
+        return (
+            email_user
+            or qcall.auth_db.model(UserModel, unverified_email=identity.email),
+            bindings.new(**key),
+        )
+    user = qcall.auth_db.model(UserModel).unchecked_search_by(uid=binding.uid)
+    if not user:
+        pkdlog("OIDC subject mapping refers to a missing user")
+        raise sirepo.util.Forbidden("OIDC subject mapping is invalid")
+    if email_user and email_user.uid != user.uid:
+        pkdlog("OIDC subject mapping conflicts with the configured email claim")
+        raise sirepo.util.Forbidden("OIDC identity conflicts with an existing account")
+    return user, binding
+
+
 def _login(
     qcall,
     user,
+    binding,
     sim_type,
     display_name=None,
     moderation_reason=None,
-    want_redirect=True,
 ):
     if not user.user_name:
         user.user_name = user.unverified_email
@@ -504,14 +555,26 @@ def _login(
     if not qcall.auth.user_if_logged_in(qcall.auth.METHOD_GUEST):
         # Preserve normal guest migration without linking other browser accounts.
         qcall.auth.reset_state()
-    qcall.auth.login(
-        this_module,
-        model=user,
-        sim_type=sim_type,
-        want_redirect=want_redirect,
-        display_name=display_name,
-        moderation_reason=moderation_reason,
-    )
+    # Existing accounts may commit during guest migration. New accounts
+    # receive their uid only inside auth.login.
+    uid = user.uid
+    if uid and not binding.uid:
+        binding.uid = uid
+        binding.save()
+    try:
+        qcall.auth.login(
+            this_module,
+            model=user,
+            sim_type=sim_type,
+            want_redirect=display_name is None,
+            display_name=display_name,
+            moderation_reason=moderation_reason,
+        )
+    except (sirepo.util.Redirect, sirepo.util.SReplyExc):
+        if not uid:
+            binding.uid = user.uid
+            binding.save()
+        raise
 
 
 async def _metadata(client):

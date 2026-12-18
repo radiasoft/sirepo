@@ -1,4 +1,4 @@
-"""OIDC email account resolution and configuration.
+"""OIDC identity binding and configuration.
 
 :copyright: Copyright (c) 2026 RadiaSoft LLC.  All Rights Reserved.
 :license: http://www.apache.org/licenses/LICENSE-2.0.html
@@ -33,36 +33,68 @@ def qcall(_qcall):
 
 def test_accounts(qcall):
     from pykern import pkunit
+    from sirepo import util
 
-    uid = _login(qcall, "subject", "Existing@Example.com")
+    uid = _login(qcall, "accounts-subject", "Existing@Example.com")
     pkunit.pkeq(True, qcall.auth.need_complete_registration(uid))
     qcall.auth.complete_registration("Existing User")
     roles = qcall.auth_db.model("UserRole").get_roles(uid)
-    pkunit.pkeq(uid, _login(qcall, "different-subject", "EXISTING@example.com"))
     pkunit.pkeq("existing@example.com", qcall.auth.user_name(uid))
     pkunit.pkeq(uid, qcall.auth.unchecked_get_user("existing@example.com"))
     pkunit.pkeq("Existing User", qcall.auth.user_display_name(uid))
+    with pytest.raises(util.Forbidden):
+        _login(qcall, "accounts-alias-subject", "EXISTING@example.com")
+    assert (
+        qcall.auth_db.model("AuthOidcUser").unchecked_search_by(
+            issuer="https://idp.example",
+            subject="accounts-alias-subject",
+        )
+        is None
+    )
+    changed = _login(qcall, "accounts-subject", "changed@example.com")
+    pkunit.pkeq(uid, changed)
     pkunit.pkeq(roles, qcall.auth_db.model("UserRole").get_roles(uid))
-    changed = _login(qcall, "subject", "changed@example.com")
-    pkunit.pkne(uid, changed)
-    pkunit.pkeq("changed@example.com", qcall.auth.user_name(changed))
-    pkunit.pkeq(uid, _login(qcall, "subject", "existing@example.com"))
-    pkunit.pkne(uid, _login(qcall, "other-subject", "other@example.com"))
+    pkunit.pkeq("existing@example.com", qcall.auth.user_name(changed))
+    pkunit.pkeq(uid, _login(qcall, "accounts-subject", "existing@example.com"))
+    pkunit.pkne(uid, _login(qcall, "accounts-other-subject", "other@example.com"))
+
+
+def test_subject_email_conflict(qcall):
+    from sirepo import util
+
+    original = _login(qcall, "conflict-stable-subject", "first@example.com")
+    qcall.auth.complete_registration("First User")
+    other = _login(qcall, "conflict-other-subject", "second@example.com")
+    qcall.auth.complete_registration("Second User")
+    with pytest.raises(util.Forbidden):
+        _login(qcall, "conflict-stable-subject", "second@example.com")
+    assert original != other
 
 
 def test_link_existing_and_pending(qcall):
     from pykern import pkunit
+    from sirepo import util
 
-    uid = _login(qcall, "email-subject", "linked@example.com")
-    pkunit.pkeq(uid, _login(qcall, "different-subject", "LINKED@example.com"))
+    qcall.auth_db.model(
+        "AuthEmailUser",
+        unverified_email="pre-existing@example.com",
+        user_name="pre-existing@example.com",
+    ).save()
+    uid = _login(qcall, "link-existing-subject", "PRE-EXISTING@example.com")
+    pkunit.pkeq("pre-existing@example.com", qcall.auth.user_name(uid))
+    with pytest.raises(util.Forbidden):
+        _login(qcall, "link-existing-other-subject", "pre-existing@example.com")
     qcall.auth_db.model("AuthEmailUser", unverified_email="pending@example.com").save()
-    uid = _login(qcall, "pending-subject", "pending@example.com")
+    uid = _login(qcall, "link-pending-subject", "pending@example.com")
     pkunit.pkeq("pending@example.com", qcall.auth.user_name(uid))
 
 
 def test_invalid_accounts(qcall):
     from sirepo import util
+    from sirepo.auth import oidc
 
+    with pytest.raises(util.Forbidden):
+        oidc._validated_identity({"email": "valid@example.com", "email_verified": True})
     for sub, email, verified in (
         ("bad", "valid@example.com", False),
         ("bad", "valid@example.com", "true"),
@@ -85,7 +117,7 @@ def test_moderation(qcall, monkeypatch):
     from pykern import pkunit
     from sirepo import feature_config
 
-    uid = _login(qcall, "subject", "moderated-existing@example.com")
+    uid = _login(qcall, "moderation-subject", "moderated-existing@example.com")
     qcall.auth.complete_registration("Existing User")
     monkeypatch.setitem(feature_config.cfg(), "is_registration_moderated", True)
     from sirepo import util
@@ -95,7 +127,11 @@ def test_moderation(qcall, monkeypatch):
     with pytest.raises(util.Redirect):
         oidc._registration_or_login(
             qcall,
-            "unregistered@example.com",
+            oidc.PKDict(
+                issuer=oidc._cfg.issuer,
+                subject="moderation-unregistered-subject",
+                email="unregistered@example.com",
+            ),
             "myapp",
         )
     assert (
@@ -107,7 +143,7 @@ def test_moderation(qcall, monkeypatch):
     pkunit.pkeq(
         "Existing User",
         qcall.auth.user_display_name(
-            _login(qcall, "subject", "moderated-existing@example.com")
+            _login(qcall, "moderation-subject", "moderated-existing@example.com")
         ),
     )
     pkunit.pkeq(uid, qcall.auth.logged_in_user())
@@ -162,9 +198,9 @@ def test_email_mapping(qcall, monkeypatch, value, domain, verified, required, ex
         claims["email_verified"] = verified
     if expected is None:
         with pytest.raises(util.Forbidden):
-            oidc._validated_email(claims)
+            oidc._validated_identity(claims)
     else:
-        assert oidc._validated_email(claims) == expected
+        assert oidc._validated_identity(claims).email == expected
 
 
 def test_email_domain(qcall):
@@ -355,6 +391,8 @@ def test_pending_states(qcall, email, consumed, expired, authorization, registra
     pending = qcall.auth_db.model(
         "AuthOidcLogin",
         email=email,
+        issuer="https://idp.example" if email else None,
+        subject="subject" if email else None,
         consumed=consumed,
         expires=srtime.utc_now() + datetime.timedelta(minutes=-1 if expired else 1),
     )
@@ -366,15 +404,10 @@ def _login(qcall, subject, email, verified=True):
     from sirepo import util
     from sirepo.auth import oidc
 
+    identity = oidc._validated_identity(
+        {"sub": subject, "email": email, "email_verified": verified}
+    )
+    user, binding = oidc._identity_user(qcall, identity)
     with pytest.raises(util.Redirect):
-        oidc._login(
-            qcall,
-            oidc._email_user(
-                qcall,
-                oidc._validated_email(
-                    {"sub": subject, "email": email, "email_verified": verified}
-                ),
-            ),
-            "myapp",
-        )
+        oidc._login(qcall, user, binding, "myapp")
     return qcall.auth.logged_in_user()
