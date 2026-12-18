@@ -46,6 +46,25 @@ CREATE TABLE zz_sentinel (
 	anything VARCHAR(8) NOT NULL,
 	PRIMARY KEY (anything)
 );
+CREATE TABLE auth_oidc_login_t (
+	state VARCHAR(64) NOT NULL, 
+	nonce VARCHAR(64), 
+	verifier VARCHAR(128), 
+	simulation_type VARCHAR(100) NOT NULL, 
+	expires DATETIME NOT NULL, 
+	email VARCHAR(255), 
+	issuer VARCHAR(2048), 
+	subject VARCHAR(255), 
+	guest_uid VARCHAR(8), 
+	PRIMARY KEY (state)
+);
+CREATE TABLE auth_oidc_user_t (
+	issuer VARCHAR(2048) NOT NULL, 
+	subject VARCHAR(255) NOT NULL, 
+	uid VARCHAR(8) NOT NULL, 
+	PRIMARY KEY (issuer, subject), 
+	UNIQUE (uid)
+);
 CREATE TABLE stripe_payment_t (
 	user_payment_key VARCHAR(12) NOT NULL, 
 	invoice_id VARCHAR(255) NOT NULL, 

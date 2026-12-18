@@ -146,6 +146,8 @@ def _init():
 
 
 def _event_auth_logout(qcall, kwargs):
+    if not kwargs.uid:
+        return
     # We must set the uid here because in _event_end_api_call we won't
     # be able to retrieve it. The user is already logged out by the
     # time _event_end_api_call is called

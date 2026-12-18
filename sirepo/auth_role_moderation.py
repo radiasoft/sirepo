@@ -133,24 +133,17 @@ class API(sirepo.quest.API):
             )
         p = _role_info(i.role, req.req_data.status)
         pkdlog("status={} uid={} role={}", p.status, i.uid, i.role)
-        # Force METHOD_EMAIL. We are sending them an email so we will
-        # need an email for them. We only have emails for METHOD_EMAIL
-        # users.
-        with self.auth.logged_in_user_set(uid=i.uid, method=self.auth.METHOD_EMAIL):
-            u = self.auth.user_name(i.uid)
-            # Sanity check. user_name() should blow up above if METHOD_EMAIL is not
-            # correct but good to be sure.
-            if not u:
-                raise AssertionError(
-                    f"auth method={self.auth.METHOD_EMAIL} is incorrect for uid={i.uid}"
-                )
-            p.pkupdate(
-                display_name=self.auth.user_display_name(i.uid),
-                uid=i.uid,
-                user_name=u,
-            )
-            _set_moderation_status(p)
-            _send_moderation_status_email(p)
+        # Email and OIDC share the account model, even in OIDC-only deployments.
+        u = self.auth_db.model("AuthEmailUser").unchecked_search_by(uid=i.uid)
+        if not u or not u.user_name:
+            raise AssertionError(f"email missing for uid={i.uid}")
+        p.pkupdate(
+            display_name=self.auth.user_display_name(i.uid),
+            uid=i.uid,
+            user_name=u.user_name,
+        )
+        _set_moderation_status(p)
+        _send_moderation_status_email(p)
         return self.reply_ok()
 
     @sirepo.quest.Spec("require_adm")

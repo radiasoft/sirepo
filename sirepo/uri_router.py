@@ -326,7 +326,8 @@ def start_tornado(ip, port, debug, is_primary=True):
     def _log(handler, which="end", fmt="", args=None):
         r = handler.request
         f = "{} ip={} uri={} "
-        a = [which, _remote_peer(r), r.uri]
+        u = r.path if r.path == "/auth-oidc-callback" else r.uri
+        a = [which, _remote_peer(r), u]
         if fmt:
             f += " " + fmt
             a += args

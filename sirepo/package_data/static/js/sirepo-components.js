@@ -3151,11 +3151,11 @@ SIREPO.app.directive('completeRegistration', function() {
             $scope.isModerated = authState.isModerated;
 
             $scope.canSubmit = () => {
-                if (! $scope.loginConfirm.data.displayName) {
+                if (! $scope.loginConfirm.data.displayName || ! $scope.loginConfirm.data.displayName.trim()) {
                     return false;
                 }
                 if ($scope.isModerated) {
-                    return !!$scope.loginConfirm.data.reason;
+                    return !!($scope.loginConfirm.data.reason && $scope.loginConfirm.data.reason.trim());
                 }
                 return true;
             };
