@@ -69,6 +69,12 @@ def test_subject_email_conflict(qcall):
     with pytest.raises(util.Forbidden):
         _login(qcall, "conflict-stable-subject", "second@example.com")
     assert original != other
+    # An unclaimed pending email row (uid=None) must not block a bound subject.
+    qcall.auth_db.model(
+        "AuthEmailUser", unverified_email="unclaimed-pending@example.com"
+    ).save()
+    qcall.auth_db.commit()
+    assert _login(qcall, "conflict-stable-subject", "unclaimed-pending@example.com") == original
 
 
 def test_missing_email_preserves_binding(qcall):
@@ -136,12 +142,17 @@ def test_urls(qcall):
         "https://idp.example",
         "http://localhost:9000",
         "http://127.0.0.1:9000",
+        "http://[::1]:9000",
     ):
         assert oidc._cfg_url(url) == url
     for url in (
         "http://idp.example",
         "//idp.example",
         "https://user:password@idp.example",
+        "https://@idp.example",
+        "https://idp.example:bad",
+        "https://idp.example/path with space",
+        "https://idp.example/\n",
         "https://idp.example/#fragment",
         "javascript:alert(1)",
     ):
@@ -198,19 +209,21 @@ def test_client_key_validation(tmp_path):
     from cryptography.hazmat.primitives.asymmetric import rsa
     from cryptography.x509.oid import NameOID
     from sirepo.auth import oidc
+    import base64
     import datetime
 
-    def _key_and_certificate(bits):
+    def _key_and_certificate(bits, start_offset=-1, end_offset=1):
         key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-client")])
+        now = datetime.datetime.now(datetime.timezone.utc)
         cert = (
             x509.CertificateBuilder()
             .subject_name(name)
             .issuer_name(name)
             .public_key(key.public_key())
             .serial_number(x509.random_serial_number())
-            .not_valid_before(datetime.datetime.utcnow())
-            .not_valid_after(datetime.datetime.utcnow() + datetime.timedelta(days=1))
+            .not_valid_before(now + datetime.timedelta(days=start_offset))
+            .not_valid_after(now + datetime.timedelta(days=end_offset))
             .sign(key, hashes.SHA256())
         )
         return key, cert
@@ -230,15 +243,31 @@ def test_client_key_validation(tmp_path):
         return cert.public_bytes(serialization.Encoding.PEM)
 
     small_key, small_cert = _key_and_certificate(2048)
-    key_4096, _ = _key_and_certificate(4096)
+    key_4096, cert_4096 = _key_and_certificate(4096)
+    expired_key, expired_cert = _key_and_certificate(4096, start_offset=-5, end_offset=-1)
     key_file = _write(tmp_path / "key.pem", _key_pem(small_key))
     small_cert_file = _write(tmp_path / "small.crt", _cert_pem(small_cert))
     with pytest.raises(AssertionError, match="at least 4096 bits"):
         oidc._load_client_credentials(key_file, small_cert_file)
 
     key_4096_file = _write(tmp_path / "large.key", _key_pem(key_4096))
+    cert_4096_file = _write(tmp_path / "large.crt", _cert_pem(cert_4096))
     with pytest.raises(AssertionError, match="does not match"):
         oidc._load_client_credentials(key_4096_file, small_cert_file)
+
+    expired_key_file = _write(tmp_path / "expired.key", _key_pem(expired_key))
+    expired_cert_file = _write(tmp_path / "expired.crt", _cert_pem(expired_cert))
+    with pytest.raises(AssertionError, match="expired or not yet valid"):
+        oidc._load_client_credentials(expired_key_file, expired_cert_file)
+
+    loaded_key, thumbprint = oidc._load_client_credentials(key_4096_file, cert_4096_file)
+    assert loaded_key is not None
+    expected_thumbprint = (
+        base64.urlsafe_b64encode(cert_4096.fingerprint(hashes.SHA256()))
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    assert thumbprint == expected_thumbprint
 
 
 @pytest.mark.parametrize(
@@ -290,6 +319,13 @@ def test_client_key_validation(tmp_path):
                 client_secret=None,
                 client_key_file="key.pem",
                 client_cert_file="cert.pem",
+                client_assertion_alg="RS256",
+            ),
+            "invalid OIDC client_assertion_alg",
+        ),
+        (
+            dict(
+                token_endpoint_auth_method="client_secret_basic",
                 client_assertion_alg="RS256",
             ),
             "invalid OIDC client_assertion_alg",

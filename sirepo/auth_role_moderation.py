@@ -134,13 +134,13 @@ class API(sirepo.quest.API):
         p = _role_info(i.role, req.req_data.status)
         pkdlog("status={} uid={} role={}", p.status, i.uid, i.role)
         # Email and OIDC share the account model, even in OIDC-only deployments.
-        u = self.auth_db.model("AuthEmailUser").search_by(uid=i.uid).user_name
-        if not u:
+        u = self.auth_db.model("AuthEmailUser").unchecked_search_by(uid=i.uid)
+        if not u or not u.user_name:
             raise AssertionError(f"email missing for uid={i.uid}")
         p.pkupdate(
             display_name=self.auth.user_display_name(i.uid),
             uid=i.uid,
-            user_name=u,
+            user_name=u.user_name,
         )
         _set_moderation_status(p)
         _send_moderation_status_email(p)

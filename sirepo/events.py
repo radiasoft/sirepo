@@ -13,7 +13,7 @@ cookies so the user is logged out of jupyterhub too).
 
 The events:
 - 'auth_logout' emitted when a user logs out, before the cookie is cleared.
-  kwargs contains uid.
+  kwargs contains uid (or None for anonymous logout).
 - 'end_api_call' emitted at the end of call_api. kwargs contains response object.
 
 :copyright: Copyright (c) 2020 RadiaSoft LLC.  All Rights Reserved.

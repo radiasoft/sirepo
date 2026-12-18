@@ -55,6 +55,7 @@ def service(request, tmp_path_factory):
         other_key=jwk.generate_key(*key_args),
         codes={},
         claims={},
+        omit_access_token=False,
         omit_id_token=False,
         malformed_token=False,
         token_error=False,
@@ -86,8 +87,14 @@ def service(request, tmp_path_factory):
             .issuer_name(name)
             .public_key(private_key.public_key())
             .serial_number(x509.random_serial_number())
-            .not_valid_before(datetime.datetime.utcnow())
-            .not_valid_after(datetime.datetime.utcnow() + datetime.timedelta(days=1))
+            .not_valid_before(
+                datetime.datetime.now(datetime.timezone.utc)
+                - datetime.timedelta(minutes=1)
+            )
+            .not_valid_after(
+                datetime.datetime.now(datetime.timezone.utc)
+                + datetime.timedelta(days=1)
+            )
             .sign(private_key, hashes.SHA256())
         )
         directory = tmp_path_factory.mktemp("oidc")
@@ -231,7 +238,9 @@ def service(request, tmp_path_factory):
                 claims.pop("email_verified")
             if p.missing_claim:
                 claims.pop(p.missing_claim)
-            token = dict(access_token="test-access-token", token_type="Bearer")
+            token = dict(token_type="Bearer")
+            if not p.omit_access_token:
+                token["access_token"] = "test-access-token"
             if not p.omit_id_token:
                 token["id_token"] = jwt.encode(
                     {"alg": algorithm},
@@ -853,9 +862,10 @@ def test_email_identity(service, registered_user):
         {"aud": "wrong-client"},
         {"aud": ["sirepo-test", "other-client"], "azp": "other-client"},
         {"nonce": "wrong-nonce"},
-        {"nonce": "wrong-nonce", "nonce_supported": False},
         {"exp": 1},
         {"iat": 9999999999},
+        {"nbf": 9999999999},
+        {"at_hash": "wrong-hash"},
         {"sub": ""},
         {"email_verified": False},
         {"email_verified": "true"},
@@ -878,6 +888,16 @@ def test_invalid_claims(service, claims):
                 assert "OIDC identity validation failed" in pkio.read_text(log)[offset:]
     finally:
         service.claims = {}
+
+
+def test_at_hash_requires_access_token(service, monkeypatch):
+    import requests
+
+    monkeypatch.setitem(service, "omit_access_token", True)
+    monkeypatch.setitem(service, "claims", {"at_hash": "present-without-access-token"})
+    with requests.Session() as session:
+        _login_failure(session.get(_authorize(service, session), allow_redirects=False))
+        assert _state(service, session).isLoggedIn is False
 
 
 def test_state_binding_consumption_and_denial(service, registered_user):

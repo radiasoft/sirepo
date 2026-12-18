@@ -25,6 +25,7 @@ import hmac
 import httpx
 import pyisemail
 import secrets
+import sqlalchemy.exc
 import time
 import urllib.parse
 import sirepo.auth
@@ -66,21 +67,25 @@ class API(sirepo.quest.API):
             self.auth.reset_state()
         async with _client() as client:
             metadata = await _metadata(client)
+            state = secrets.token_urlsafe(32)
+            nonce = secrets.token_urlsafe(32)
+            verifier = secrets.token_urlsafe(48)
+            url, _ = client.create_authorization_url(
+                metadata["authorization_endpoint"],
+                state=state,
+                nonce=nonce,
+                code_verifier=verifier,
+                response_mode="query",
+            )
             _delete_expired(self)
             _finish_pending(self)
-            pending = _new_pending(
+            _new_pending(
                 self,
                 req.type,
                 guest_uid,
-                nonce=secrets.token_urlsafe(32),
-                verifier=secrets.token_urlsafe(48),
-            )
-            url, _ = client.create_authorization_url(
-                metadata["authorization_endpoint"],
-                state=pending.state,
-                nonce=pending.nonce,
-                code_verifier=pending.verifier,
-                response_mode="query",
+                state=state,
+                nonce=nonce,
+                verifier=verifier,
             )
         return self.reply_redirect(url)
 
@@ -222,6 +227,11 @@ class API(sirepo.quest.API):
                     keys,
                     algorithms=["RS256", "RS384", "RS512", "ES256", "ES384", "ES512"],
                 )
+                access_token = token.get("access_token")
+                if "at_hash" in decoded.claims and (
+                    not isinstance(access_token, str) or not access_token
+                ):
+                    raise sirepo.util.Forbidden("missing OIDC access token for at_hash")
                 claims = CodeIDToken(
                     decoded.claims,
                     decoded.header,
@@ -232,7 +242,7 @@ class API(sirepo.quest.API):
                     params={
                         "nonce": login.nonce,
                         "client_id": _cfg.client_id,
-                        "access_token": token.get("access_token"),
+                        "access_token": access_token,
                     },
                 )
                 claims.validate(leeway=30)
@@ -241,6 +251,7 @@ class API(sirepo.quest.API):
                 OAuthError,
                 JoseError,
                 httpx.HTTPError,
+                httpx.InvalidURL,
                 ValueError,
                 KeyError,
                 TypeError,
@@ -293,6 +304,8 @@ def init_apis(*args, **kwargs):
         "private_key_jwt",
     ):
         raise AssertionError("invalid OIDC token_endpoint_auth_method")
+    if _cfg.client_assertion_alg not in ("PS256", "PS384", "PS512"):
+        raise AssertionError("invalid OIDC client_assertion_alg")
     if _cfg.token_endpoint_auth_method == "private_key_jwt":
         if _cfg.client_secret:
             raise AssertionError("OIDC client_secret must be unset for private_key_jwt")
@@ -300,8 +313,6 @@ def init_apis(*args, **kwargs):
             raise AssertionError(
                 "OIDC client_key_file and client_cert_file are required for private_key_jwt"
             )
-        if _cfg.client_assertion_alg not in ("PS256", "PS384", "PS512"):
-            raise AssertionError("invalid OIDC client_assertion_alg")
         _cfg.client_signing_key, _cfg.client_cert_thumbprint = _load_client_credentials(
             _cfg.client_key_file, _cfg.client_cert_file
         )
@@ -325,10 +336,10 @@ def init_apis(*args, **kwargs):
     )
 
 
-def _new_pending(qcall, sim_type, guest_uid, **fields):
+def _new_pending(qcall, sim_type, guest_uid, state=None, **fields):
     pending = qcall.auth_db.model(
         "AuthOidcLogin",
-        state=secrets.token_urlsafe(32),
+        state=state or secrets.token_urlsafe(32),
         simulation_type=sim_type,
         expires=sirepo.srtime.utc_now() + _LOGIN_LIFETIME,
         guest_uid=guest_uid,
@@ -357,13 +368,15 @@ def _finish_pending(qcall):
 
 
 def _event_auth_logout(qcall, kwargs):
-    _finish_pending(qcall)
+    if _finish_pending(qcall):
+        qcall.auth_db.commit()
 
 
 def _event_end_api_call(qcall, kwargs):
     pending = _pending(qcall)
     if pending and not _same_context(qcall, pending.guest_uid):
-        _finish_pending(qcall)
+        if _finish_pending(qcall):
+            qcall.auth_db.commit()
         qcall.cookie.save_to_reply(kwargs.resp)
 
 
@@ -392,12 +405,17 @@ def _delete_expired(qcall):
 
 
 def _cfg_url(value):
-    if not isinstance(value, str):
-        raise AssertionError("OIDC URL must be a string")
+    if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 for c in value):
+        raise AssertionError("OIDC URL must be a valid string")
     u = urllib.parse.urlsplit(value)
+    try:
+        _ = u.port
+    except ValueError as e:
+        raise AssertionError("OIDC URL has an invalid port") from e
     if (
         u.scheme not in ("https", "http")
         or not u.hostname
+        or "@" in u.netloc
         or u.username
         or u.password
         or u.fragment
@@ -457,6 +475,15 @@ def _load_client_credentials(key_file, cert_file):
         raise AssertionError("OIDC client certificate must contain an RSA public key")
     if key.public_key().public_numbers() != public_key.public_numbers():
         raise AssertionError("OIDC client key does not match its certificate")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    not_before = getattr(cert, "not_valid_before_utc", None) or (
+        cert.not_valid_before.replace(tzinfo=datetime.timezone.utc)
+    )
+    not_after = getattr(cert, "not_valid_after_utc", None) or (
+        cert.not_valid_after.replace(tzinfo=datetime.timezone.utc)
+    )
+    if not (not_before <= now <= not_after):
+        raise AssertionError("OIDC client certificate is expired or not yet valid")
     thumbprint = (
         base64.urlsafe_b64encode(cert.fingerprint(hashes.SHA256()))
         .rstrip(b"=")
@@ -539,7 +566,7 @@ def _identity_user(qcall, identity):
     if not user:
         pkdlog("OIDC subject mapping refers to a missing user")
         raise sirepo.util.Forbidden("OIDC subject mapping is invalid")
-    if email_user and email_user.uid != user.uid:
+    if email_user and email_user.uid and email_user.uid != user.uid:
         pkdlog("OIDC subject mapping conflicts with the configured email claim")
         raise sirepo.util.Forbidden("OIDC identity conflicts with an existing account")
     return user, binding
@@ -578,6 +605,19 @@ def _login(
         if not uid:
             binding.uid = user.uid
             binding.save()
+        try:
+            qcall.auth_db.commit()
+        except sqlalchemy.exc.IntegrityError:
+            qcall.auth.reset_state()
+            pkdlog("OIDC account binding conflicted on commit")
+            raise sirepo.util.Forbidden("OIDC account conflict") from None
+        raise
+    except sqlalchemy.exc.IntegrityError:
+        qcall.auth.reset_state()
+        pkdlog("OIDC account creation conflicted on commit")
+        raise sirepo.util.Forbidden("OIDC account conflict") from None
+    except Exception:
+        qcall.auth.reset_state()
         raise
 
 
@@ -597,6 +637,7 @@ async def _metadata(client):
         return metadata
     except (
         httpx.HTTPError,
+        httpx.InvalidURL,
         ValueError,
         KeyError,
         TypeError,
