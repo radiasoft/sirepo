@@ -60,7 +60,12 @@ def create_user(email, display_name):
             email,
             display_name,
         )
-        with qcall.auth.logged_in_user_set(u, method=sirepo.auth.METHOD_EMAIL):
+        m = (
+            sirepo.auth.METHOD_EMAIL
+            if sirepo.auth.METHOD_EMAIL in sirepo.auth.valid_methods
+            else sirepo.auth.METHOD_OIDC
+        )
+        with qcall.auth.logged_in_user_set(u, method=m):
             n = sirepo.sim_api.jupyterhublogin.create_user(
                 qcall=qcall,
             )

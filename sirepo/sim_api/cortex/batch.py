@@ -76,12 +76,11 @@ async def op(op_name, op_args):
 
 
 def _auth_method():
-    # The batch user logs in with email, but dev servers may only allow guests
-    return (
-        sirepo.auth.METHOD_EMAIL
-        if sirepo.auth.METHOD_EMAIL in sirepo.auth.valid_methods
-        else sirepo.auth.METHOD_GUEST
-    )
+    # The batch user logs in with email or OIDC, but dev servers may only allow guests
+    for m in (sirepo.auth.METHOD_EMAIL, sirepo.auth.METHOD_OIDC):
+        if m in sirepo.auth.valid_methods:
+            return m
+    return sirepo.auth.METHOD_GUEST
 
 
 def _batch_uid():

@@ -116,6 +116,10 @@ def test_link_existing_and_pending(qcall):
     qcall.auth_db.model("AuthEmailUser", unverified_email="pending@example.com").save()
     uid = _login(qcall, "link-pending-subject", "pending@example.com")
     pkunit.pkeq("pending@example.com", qcall.auth.user_name(uid))
+    cli_uid = qcall.auth.create_user_from_email("cli-user@example.com", "CLI User")
+    qcall.auth_db.commit()
+    pkunit.pkeq(cli_uid, _login(qcall, "cli-user-subject", "cli-user@example.com"))
+    pkunit.pkeq("CLI User", qcall.auth.user_display_name(cli_uid))
 
 
 def test_invalid_accounts(qcall):

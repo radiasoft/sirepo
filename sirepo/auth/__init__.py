@@ -252,10 +252,12 @@ class _Auth(sirepo.quest.Attr):
         return values, True
 
     def create_user_from_email(self, email, display_name):
-        u = self._create_user(_METHOD_MODULES[METHOD_EMAIL], want_login=False)
+        m = _METHOD_MODULES.get(METHOD_EMAIL) or _METHOD_MODULES.get(METHOD_OIDC)
+        assert m, "email or oidc auth method must be configured"
+        u = self._create_user(m, want_login=False)
         self.user_registration(uid=u, display_name=display_name)
         self.qcall.auth_db.model(
-            self.get_module(METHOD_EMAIL).UserModel,
+            m.UserModel,
             unverified_email=email,
             uid=u,
             user_name=email,

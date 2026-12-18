@@ -265,7 +265,12 @@ def import_xlsx(uid_or_email, *args):
         u = qcall.auth.unchecked_get_user(uid_or_email)
         if not u:
             pykern.pkcli.command_error(f"invalid uid_or_email: {uid_or_email}")
-        with qcall.auth.logged_in_user_set(u, method=sirepo.auth.METHOD_EMAIL):
+        m = (
+            sirepo.auth.METHOD_EMAIL
+            if sirepo.auth.METHOD_EMAIL in sirepo.auth.valid_methods
+            else sirepo.auth.METHOD_OIDC
+        )
+        with qcall.auth.logged_in_user_set(u, method=m):
             for f in args:
                 _import_xlsx(f)
 
