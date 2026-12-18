@@ -389,6 +389,17 @@ def test_login_registration_and_cookie_recovery(service, monkeypatch):
                 db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                 for table in ("auth_email_user_t", "user_registration_t")
             ] == counts
+        for display_name in (None, "", " \t", 12):
+            r = session.post(
+                p.url + "/auth-oidc-complete-registration",
+                json=dict(
+                    simulationType="myapp",
+                    displayName=display_name,
+                    reason="Research with OIDC",
+                ),
+            )
+            assert r.status_code == 500
+            assert _state(p, session).isLoggedIn is False
         if p.moderated:
             for reason in (None, "", " \t", 12):
                 r = session.post(

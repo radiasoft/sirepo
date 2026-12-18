@@ -112,7 +112,10 @@ class API(sirepo.quest.API):
         reason = req.req_data.get("reason")
         if moderated and (not isinstance(reason, str) or not reason.strip()):
             raise sirepo.util.UserAlert("Reason for requesting access not provided")
-        name = self.auth.parse_display_name(req.req_data.get("displayName"))
+        display_name = req.req_data.get("displayName")
+        if not isinstance(display_name, str) or not display_name.strip():
+            raise sirepo.util.UserAlert("Full name not provided")
+        name = self.auth.parse_display_name(display_name)
         identity = PKDict(
             issuer=pending.issuer,
             subject=pending.subject,
@@ -370,6 +373,8 @@ def _finish_pending(qcall):
 def _event_auth_logout(qcall, kwargs):
     if _finish_pending(qcall):
         qcall.auth_db.commit()
+    else:
+        qcall.cookie.unchecked_remove(_COOKIE_STATE)
 
 
 def _event_end_api_call(qcall, kwargs):

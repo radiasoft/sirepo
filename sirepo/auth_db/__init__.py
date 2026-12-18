@@ -258,11 +258,16 @@ class _AuthDb(sirepo.quest.Attr):
             return
         s = self._orm_session
         self._orm_session = None
-        if commit:
-            s.commit()
-        else:
+        try:
+            if commit:
+                s.commit()
+            else:
+                s.rollback()
+        except Exception:
             s.rollback()
-        s.close()
+            raise
+        finally:
+            s.close()
 
     def init_quest_for_child(self, *args, **kwargs):
         # TODO(robnagler): Consider nested transactions
